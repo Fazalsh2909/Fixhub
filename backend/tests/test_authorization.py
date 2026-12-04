@@ -239,3 +239,141 @@ def test_csrf_origin_mismatch_rejected(db):
         headers={"origin": "http://testserver"},
     )
     assert r.status_code in (200, 400), r.text
+
+
+
+def test_same_verified_github_identity_can_share_repository(db, monkeypatch):
+    """Separate FixHub accounts for one GitHub user can share a connected repo."""
+    from app.github import app_auth as _app_auth
+    from app.github import client as _gh
+    from app.db.models import GitHubConnection
+    from tests.conftest import make_github_identity
+
+    github_id = 424242
+    owner = make_user(db, email="same-gh-owner@example.com")
+    second = make_user(db, email="same-gh-second@example.com")
+    make_github_identity(
+        db, owner, github_user_id=github_id, login="Fazalsh2909",
+        installations=("160278166",), token="owner-token",
+    )
+    make_github_identity(
+        db, second, github_user_id=github_id, login="Fazalsh2909",
+        installations=("160278166",), token="second-token",
+    )
+    repo = Repository(
+        github_full_name="Fazalsh2909/nexus-mcp-intelligence",
+        installation_id="160278166",
+        owner_id=owner.id,
+        github_user_id=github_id,
+    )
+    db.add(repo)
+    db.commit()
+    owner_task = Task(
+        repository=repo.github_full_name,
+        repository_id=repo.id,
+        owner_id=owner.id,
+        trigger_type="issue",
+        issue_number=7,
+        issue_title="owner-only task",
+        status="COMPLETED",
+    )
+    db.add(owner_task)
+    db.commit()
+
+    monkeypatch.setattr(
+        _gh, "list_user_installations",
+        lambda *, token: [{"id": "160278166", "account": "Fazalsh2909", "type": "User"}],
+    )
+    monkeypatch.setattr(
+        _gh, "list_user_installation_repos",
+        lambda *, token, installation_id: [
+            {"full_name": "Fazalsh2909/nexus-mcp-intelligence",
+             "private": True, "default_branch": "main"}
+        ],
+    )
+    monkeypatch.setattr(_app_auth, "installation_token", lambda iid: "installation-token")
+    monkeypatch.setattr(
+        _gh, "list_issues",
+        lambda **kwargs: [{"number": 1, "title": "visible after verified share"}],
+    )
+
+    second_cookies = session_cookies(db, second)
+    c = TestClient(app)
+    connected = c.post(
+        "/api/repositories/connect",
+        json={
+            "github_full_name": "Fazalsh2909/nexus-mcp-intelligence",
+            "installation_id": "160278166",
+        },
+        cookies=second_cookies,
+    )
+    assert connected.status_code == 200, connected.text
+    assert connected.json()["connected"] is True
+
+    visible = c.get("/api/repositories", cookies=second_cookies)
+    assert visible.status_code == 200
+    assert any(
+        row["github_full_name"] == "Fazalsh2909/nexus-mcp-intelligence"
+        for row in visible.json()
+    )
+    issues = c.get(
+        "/api/github/issues",
+        params={"repo": "Fazalsh2909/nexus-mcp-intelligence"},
+        cookies=second_cookies,
+    )
+    assert issues.status_code == 200, issues.text
+    assert issues.json()[0]["number"] == 1
+
+    # Repository sharing does not grant access to the first user's task history.
+    assert c.get(f"/api/tasks/{owner_task.id}", cookies=second_cookies).status_code == 404
+    assert (
+        db.query(GitHubConnection)
+        .filter(
+            GitHubConnection.user_id == second.id,
+            GitHubConnection.installation_id == "160278166",
+            GitHubConnection.github_user_id == github_id,
+        )
+        .first()
+        is not None
+    )
+
+
+def test_repository_cannot_be_shared_with_different_github_identity(db, monkeypatch):
+    from app.github import client as _gh
+    from tests.conftest import make_github_identity
+
+    owner = make_user(db, email="different-gh-owner@example.com")
+    other = make_user(db, email="different-gh-other@example.com")
+    make_github_identity(
+        db, owner, github_user_id=1111, login="owner",
+        installations=("shared-install",), token="owner-token",
+    )
+    make_github_identity(
+        db, other, github_user_id=2222, login="other",
+        installations=("shared-install",), token="other-token",
+    )
+    db.add(
+        Repository(
+            github_full_name="acme/private",
+            installation_id="shared-install",
+            owner_id=owner.id,
+            github_user_id=1111,
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(
+        _gh, "list_user_installations",
+        lambda *, token: [{"id": "shared-install", "account": "acme", "type": "User"}],
+    )
+    monkeypatch.setattr(
+        _gh, "list_user_installation_repos",
+        lambda *, token, installation_id: [
+            {"full_name": "acme/private", "private": True, "default_branch": "main"}
+        ],
+    )
+    response = TestClient(app).post(
+        "/api/repositories/connect",
+        json={"github_full_name": "acme/private", "installation_id": "shared-install"},
+        cookies=session_cookies(db, other),
+    )
+    assert response.status_code == 404, response.text
