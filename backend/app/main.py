@@ -18,7 +18,7 @@ from app.api.ide import router as ide_router
 from app.api.llm_keys import router as llm_keys_router
 from app.config import settings
 from app.db.database import Base, engine
-from app.db.models import GitHubConnection, Repository, Task, User  # noqa: F401  (register tables)
+from app.db.models import GitHubAuthorization, GitHubConnection, Repository, Task, User  # noqa: F401  (register tables)
 from app.github.install import router as github_install_router
 from app.github.webhook import router as github_router
 
@@ -551,13 +551,23 @@ def _repo_verification_guard(row: Repository, repo: str, user: User, db: Session
 def list_repositories(
     user: User = Depends(get_current_user), db: Session = Depends(_db)
 ) -> list[dict]:
-    rows = (
-        db.query(Repository)
-        .filter(Repository.owner_id == user.id)
-        .order_by(Repository.id.desc())
-        .limit(200)
-        .all()
+    auth = (
+        db.query(GitHubAuthorization)
+        .filter(
+            GitHubAuthorization.user_id == user.id,
+            GitHubAuthorization.github_user_id.isnot(None),
+        )
+        .first()
     )
+    query = db.query(Repository)
+    if auth is not None:
+        query = query.filter(
+            (Repository.owner_id == user.id)
+            | (Repository.github_user_id == auth.github_user_id)
+        )
+    else:
+        query = query.filter(Repository.owner_id == user.id)
+    rows = query.order_by(Repository.id.desc()).limit(200).all()
     return [
         {
             "id": r.id,
@@ -647,7 +657,17 @@ def connect_repository(
     # Repo row: Repository rows are globally unique (unique full_name) and
     # another owner's row cannot be stolen — unchanged Phase 2 posture.
     repo = db.query(Repository).filter(Repository.github_full_name == full_name).first()
-    if repo and repo.owner_id is not None and repo.owner_id != user.id:
+    if (
+        repo
+        and repo.owner_id is not None
+        and repo.owner_id != user.id
+        and (
+            repo.github_user_id is None
+            or int(repo.github_user_id) != int(ident["github_user_id"])
+        )
+    ):
+        # A repository may be shared across FixHub accounts only when GitHub
+        # independently verifies the same immutable user identity for both.
         raise HTTPException(status_code=404, detail="repository not found")
     now = datetime.now(timezone.utc)
     if not repo:
@@ -760,7 +780,12 @@ def list_installed_repos(
         )
     rows = {
         r.github_full_name: r
-        for r in db.query(Repository).filter(Repository.owner_id == user.id).all()
+        for r in db.query(Repository)
+        .filter(
+            (Repository.owner_id == user.id)
+            | (Repository.github_user_id == ident["github_user_id"])
+        )
+        .all()
     }
     out = []
     for inst in installations:
