@@ -18,7 +18,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import Repository, Task, User, UserSession
+from app.db.models import GitHubAuthorization, Repository, Task, User, UserSession
 
 
 def _db():
@@ -108,15 +108,36 @@ def require_owned_task(
 def require_owned_repository_by_name(
     full_name: str, user: User, db: Session
 ) -> Repository:
-    """Repository scoped to the authenticated user. 404 when missing/not owned."""
+    """Resolve a repo owned by this FixHub user or verified same GitHub identity.
+
+    A second FixHub account may access a repository only after independently
+    authorizing the exact same immutable GitHub user ID. Callers must still run
+    installation_verified_for_user(), which revalidates the installation and
+    exact repository against GitHub's current grants before using an App token.
+    Task ownership remains strictly per-FixHub-user.
+    """
     row = (
         db.query(Repository)
-        .filter(
-            Repository.github_full_name == full_name, Repository.owner_id == user.id
-        )
+        .filter(Repository.github_full_name == full_name)
         .first()
     )
     if not row:
+        raise HTTPException(status_code=404, detail="repository not found")
+    if row.owner_id == user.id:
+        return row
+    auth = (
+        db.query(GitHubAuthorization)
+        .filter(
+            GitHubAuthorization.user_id == user.id,
+            GitHubAuthorization.github_user_id.isnot(None),
+        )
+        .first()
+    )
+    if (
+        auth is None
+        or row.github_user_id is None
+        or int(row.github_user_id) != int(auth.github_user_id)
+    ):
         raise HTTPException(status_code=404, detail="repository not found")
     return row
 
