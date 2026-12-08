@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import Depends, FastAPI, Query, Request
 from sqlalchemy.orm import Session
 
+from app.api.agents import router as agents_router
 from app.api.auth import router as auth_router
 from app.api.auth_social import router as auth_social_router
 from app.api.deps import (
@@ -29,6 +30,19 @@ app.include_router(llm_keys_router)
 app.include_router(github_router)
 app.include_router(github_install_router)
 app.include_router(ide_router)
+app.include_router(agents_router)
+
+
+@app.on_event("startup")
+def _validate_agent_config() -> None:
+    """Fail fast on an unusable multi-agent configuration.
+
+    A typo in EXECUTION_MODE must stop startup instead of silently running the
+    single-agent path when an operator believes orchestration is enabled.
+    """
+    from app.config import validate_execution_mode
+
+    validate_execution_mode()
 
 
 _VALID_ENVS = {"dev", "staging", "prod"}

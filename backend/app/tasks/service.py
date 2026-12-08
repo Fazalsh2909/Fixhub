@@ -189,6 +189,14 @@ def _cleanup(task_id: int) -> None:
         _destroy_vm_resources(int(task_id))
     except Exception:
         pass
+    # Multi-agent: agent copies and read-only snapshots are disposable and live
+    # outside the canonical workspace, so they are always removed.
+    try:
+        from app.workspaces import manager as _ws_manager
+
+        _ws_manager.cleanup_task(int(task_id))
+    except Exception:
+        pass
     if settings.WORKSPACE_KEEP:
         return
     try:
@@ -1697,6 +1705,181 @@ def _fail_usage_limit(db, task: Task, reason: str) -> dict:
     return {"status": "FAILED", "error": task.error, "usage_limited": True}
 
 
+def _resolve_execution_mode(db, task: Task) -> str:
+    """Choose the execution architecture once per task, then persist it.
+
+    A task created before the multi-agent release has `execution_mode = ''`;
+    it adopts the deployment default on its first claim and keeps it forever.
+    That is what makes a rollback safe: flipping `EXECUTION_MODE` affects new
+    tasks only, never a task that is already running.
+    """
+    stored = str(getattr(task, "execution_mode", "") or "").strip().lower()
+    if stored in ("single", "multi"):
+        return stored
+    configured = str(getattr(settings, "EXECUTION_MODE", "single") or "").strip().lower()
+    mode = configured if configured in ("single", "multi") else "single"
+    try:
+        task.execution_mode = mode
+        db.commit()
+    except Exception:
+        db.rollback()
+    return mode
+
+
+def _publish_outcome(
+    db, task: Task, path: str, *, summary: str, auto_publish: bool | None = None
+) -> dict:
+    """The single publication path: no-change guard, stale guard, gate, publish.
+
+    Shared by the single-agent run and the multi-agent handoff, so both obey
+    the same rules: a green upstream fix wins, `AUTO_PUBLISH=0` stops at
+    NEEDS_REVIEW for a human, and only FixHub commits, pushes and opens a PR.
+    """
+    try:
+        if not _pub.has_meaningful_changes(path):
+            _event(db, task.id, "AGENT_FINISHED", {"result": "no changes produced"})
+            db.commit()
+            out = _no_changes_outcome(db, task)
+            out.setdefault("summary", summary)
+            return out
+    except _pub.PublishError as exc:
+        _set(db, task, status="FAILED", error=str(exc)[:1000])
+        _event(db, task.id, "FAILED", {"reason": "git_status_failed"})
+        db.commit()
+        _cleanup(task.id)
+        return {"status": "FAILED", "error": task.error}
+
+    changed = _pub.changed_files(path)
+    branch, title, pr_body = _pending_title_body(task, summary)
+
+    # Stale guard: a green fixhub PR already touching these files wins; never
+    # publish a competing rewrite on top of a landed fix.
+    green = _green_upstream_fix(
+        token=_repo_token(db, task), full_name=task.repository, changed=changed
+    )
+    if green:
+        _set(db, task, status="COMPLETED", branch=branch, error="")
+        _event(db, task.id, "SUPERSEDED", {"by": green})
+        db.commit()
+        _cleanup(task.id)
+        return {"status": "COMPLETED", "superseded_by": green, "summary": summary}
+
+    # Review gate: stop here for human approval (no commit, keep workspace).
+    if not _resolve_auto_publish(auto_publish):
+        _set(db, task, status="NEEDS_REVIEW", branch=branch, error="")
+        _event(db, task.id, "NEEDS_REVIEW", {"branch": branch, "files": changed[:20]})
+        db.commit()
+        return {
+            "status": "NEEDS_REVIEW",
+            "branch": branch,
+            "files": changed,
+            "summary": summary,
+        }
+
+    out = _publish_task(
+        db,
+        task,
+        path,
+        branch=branch,
+        summary=summary,
+        title=title,
+        body=pr_body,
+    )
+    # _publish_task commits and cleans up its own terminal states.
+    return out
+
+
+def _run_multi_agent_outcome(
+    db, task: Task, path: str, ctx, llm_scope, *, auto_publish: bool | None, repair: bool
+) -> dict:
+    """Run the orchestrator, then apply the shared publication gate."""
+    from app.orchestration import service as _orch
+
+    outcome = _orch.run_multi_agent(
+        db,
+        task=task,
+        path=path,
+        ctx=ctx,
+        llm_scope=llm_scope,
+        lease_guard=_lease_guard_for(db, task.id),
+        is_cancelled=_cancel_flag(task.id),
+        provider=str(getattr(llm_scope, "provider", "") or ""),
+        model=str(getattr(llm_scope, "model", "") or ""),
+        auto_publish=auto_publish,
+        repair=repair,
+    )
+    _event(
+        db,
+        task.id,
+        "ORCHESTRATION_FINISHED",
+        {
+            "status": outcome.status,
+            "plan_version": outcome.plan_version,
+            "revisions": outcome.revision_rounds,
+            "error": (outcome.error or "")[:300],
+        },
+    )
+    db.commit()
+    if outcome.status == _orch.READY:
+        result = _publish_outcome(
+            db, task, path, summary=outcome.summary, auto_publish=auto_publish
+        )
+        stage = {
+            "AWAITING_CI": "awaiting_ci",
+            "NEEDS_REVIEW": "needs_review",
+            "COMPLETED": "completed",
+            "FAILED": "failed",
+            "BLOCKED": "failed",
+        }.get(str(result.get("status")), "failed")
+        _orch.mark_published(db, task.id, stage=stage)
+        result["orchestrated"] = True
+        return result
+    if outcome.status == _orch.NEEDS_HUMAN:
+        branch, _, _ = _pending_title_body(task, outcome.summary)
+        _set(
+            db,
+            task,
+            status="NEEDS_REVIEW",
+            branch=branch,
+            error=(outcome.error or outcome.summary or "needs human")[:1000],
+        )
+        _event(
+            db,
+            task.id,
+            "NEEDS_REVIEW",
+            {"reason": "needs_human", "detail": (outcome.error or "")[:300]},
+        )
+        db.commit()
+        return {
+            "status": "NEEDS_REVIEW",
+            "error": task.error,
+            "orchestrated": True,
+            "needs_human": True,
+        }
+    if outcome.status == _orch.CANCELLED:
+        _set(db, task, status="CANCELLED", error="cancelled by user")
+        _event(db, task.id, "CANCELLED", {"at": "orchestration"})
+        db.commit()
+        _cleanup(task.id)
+        return {"status": "CANCELLED", "orchestrated": True}
+    if outcome.status == _orch.BLOCKED:
+        _set(db, task, status="BLOCKED", error=(outcome.error or outcome.summary)[:1000])
+        _event(db, task.id, "BLOCKED", {"reason": "orchestration_blocked"})
+        db.commit()
+        _cleanup(task.id)
+        return {"status": "BLOCKED", "error": task.error, "orchestrated": True}
+    _set(
+        db,
+        task,
+        status="FAILED",
+        error=(outcome.error or outcome.summary or "orchestration failed")[:1000],
+    )
+    _event(db, task.id, "FAILED", {"reason": "orchestration_failed"})
+    db.commit()
+    _cleanup(task.id)
+    return {"status": "FAILED", "error": task.error, "orchestrated": True}
+
+
 def run_task_inline(
     task_id: int,
     *,
@@ -2101,6 +2284,19 @@ def run_task_inline(
         # Phase 4.5: one cumulative agent budget for the run
         # (per-invocation LLM_MAX_RUNTIME_S still applies).
         # Coherence: per-run(900) <= budget(2100) < RQ kill(2400) < lease(3600).
+        # Multi-agent handoff. Chosen once per task and persisted; the single
+        # path below is untouched when the mode is "single".
+        if _resolve_execution_mode(db, task) == "multi":
+            return _run_multi_agent_outcome(
+                db,
+                task,
+                path,
+                ctx,
+                llm_scope,
+                auto_publish=auto_publish,
+                repair=repair,
+            )
+
         import time as _time
 
         agent_deadline = _time.monotonic() + settings.AGENT_BUDGET_S
@@ -2220,65 +2416,10 @@ def run_task_inline(
             preserved["summary"] = result.summary
             return preserved
 
-        # --- git (FixHub owns it) ---
-        try:
-            if not _pub.has_meaningful_changes(path):
-                _event(db, task.id, "AGENT_FINISHED", {"result": "no changes produced"})
-                db.commit()
-                out = _no_changes_outcome(db, task)
-                out.setdefault("summary", result.summary)
-                return out
-        except _pub.PublishError as exc:
-            _set(db, task, status="FAILED", error=str(exc)[:1000])
-            _event(db, task.id, "FAILED", {"reason": "git_status_failed"})
-            db.commit()
-            _cleanup(task.id)
-            return {"status": "FAILED", "error": task.error}
-
-        changed = _pub.changed_files(path)
-        branch, title, pr_body = _pending_title_body(task, result.summary)
-
-        # --- stale-guard: a green fixhub PR already touching these files wins;
-        # never publish a competing rewrite on top of a landed fix ---
-        green = _green_upstream_fix(
-            token=_repo_token(db, task), full_name=task.repository, changed=changed
+        # --- git + review gate + publish (shared with the multi-agent path) ---
+        return _publish_outcome(
+            db, task, path, summary=result.summary, auto_publish=auto_publish
         )
-        if green:
-            _set(db, task, status="COMPLETED", branch=branch, error="")
-            _event(db, task.id, "SUPERSEDED", {"by": green})
-            db.commit()
-            _cleanup(task.id)
-            return {
-                "status": "COMPLETED",
-                "superseded_by": green,
-                "summary": result.summary,
-            }
-
-        # --- review gate: stop here for IDE approval (no commit, keep workspace) ---
-        if not _resolve_auto_publish(auto_publish):
-            _set(db, task, status="NEEDS_REVIEW", branch=branch, error="")
-            _event(
-                db, task.id, "NEEDS_REVIEW", {"branch": branch, "files": changed[:20]}
-            )
-            db.commit()
-            return {
-                "status": "NEEDS_REVIEW",
-                "branch": branch,
-                "files": changed,
-                "summary": result.summary,
-            }
-
-        out = _publish_task(
-            db,
-            task,
-            path,
-            branch=branch,
-            summary=result.summary,
-            title=title,
-            body=pr_body,
-        )
-        # _publish_task commits and cleans up its own terminal states.
-        return out
     finally:
         db.close()
 
