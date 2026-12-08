@@ -273,6 +273,23 @@ def _integrate(db, *, rows, canonical: str, applied: set[int]) -> dict:
     }
 
 
+def _responsible_for(review) -> str:
+    """Which specialist owns the first actionable review finding.
+
+    A review that only says "tests are weak" should go back to the test
+    engineer, not to whoever happened to write the production code.
+    """
+    for finding in getattr(review, "findings", ()) or ():
+        category = str(getattr(finding, "category", "") or "").lower()
+        hint = category
+        if category in ("pipeline", "ci", "workflow"):
+            hint = f"{category} workflow .github/workflows"
+        agent = _classifier.responsible_agent({"name": category, "detail": hint})
+        if agent != "issue_fixer":
+            return agent
+    return "issue_fixer"
+
+
 def _reset_for_feedback(db, rows, *, agent_type: str, feedback: list[str], revision: int):
     """Re-open only the responsible assignment; completed work is reused."""
     modifying = [r for r in rows if agent_registry.get(r.agent_type).modifying]
@@ -716,7 +733,7 @@ def run_multi_agent(
         target = _reset_for_feedback(
             db,
             rows,
-            agent_type="issue_fixer",
+            agent_type=_responsible_for(last_review),
             feedback=feedback,
             revision=attempt,
         )
