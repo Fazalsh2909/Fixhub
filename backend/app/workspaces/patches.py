@@ -20,6 +20,16 @@ from dataclasses import dataclass, field
 
 from app.config import settings
 
+# The baseline commit is an internal, unreferenced object. Its identity is
+# supplied explicitly so patch extraction never depends on a developer's global
+# or repository git config (CI runners have neither).
+_BASELINE_IDENTITY = (
+    "-c",
+    "user.name=FixHub Agents",
+    "-c",
+    "user.email=agents@fixhub.invalid",
+)
+
 _MAX_PATCH_BYTES = 400_000
 _HUNK_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$", re.MULTILINE)
 
@@ -113,9 +123,10 @@ def workspace_baseline(canonical: str) -> str:
             return ""
         head = _git(canonical, canonical, ["rev-parse", "HEAD"], index_file)
         parent = (head.stdout or "").strip()
-        args = ["commit-tree", tree.stdout.strip(), "-m", "fixhub agent baseline"]
+        args = [*_BASELINE_IDENTITY, "commit-tree", tree.stdout.strip()]
         if parent:
-            args[2:2] = ["-p", parent]
+            args += ["-p", parent]
+        args += ["-m", "fixhub agent baseline"]
         commit = _git(canonical, canonical, args, index_file)
         if commit.returncode != 0:
             return ""
@@ -143,7 +154,15 @@ def extract(
     if not os.path.isdir(agent_workspace):
         return PatchResult(error="agent workspace is missing", base_commit=head)
     # Diff against the canonical tree as it is NOW (see workspace_baseline).
-    base_ref = (base or workspace_baseline(canonical) or head)
+    # Falling back to HEAD here would silently re-emit another agent's already
+    # integrated change as a brand-new file, which then fails to apply, so a
+    # baseline that cannot be computed is an error, not a downgrade.
+    base_ref = base or workspace_baseline(canonical)
+    if not base_ref:
+        return PatchResult(
+            error="could not compute the workspace baseline for patch extraction",
+            base_commit=head,
+        )
     fd, index_file = tempfile.mkstemp(prefix="fixhub-index-")
     os.close(fd)
     try:

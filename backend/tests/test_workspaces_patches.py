@@ -139,6 +139,59 @@ def test_deleted_file_is_represented(repo):
     assert not (Path(repo) / "calc.py").exists()
 
 
+def test_patch_baseline_needs_no_git_identity(repo, tmp_path, monkeypatch):
+    """CI runners have no global git config; the baseline must not need one.
+
+    A workspace cloned from a remote has no repository-local `user.email`
+    either, so relying on it makes the second patch of a task silently degrade
+    to a diff against HEAD and fail to apply.
+    """
+    _git(repo, "config", "--unset", "user.email")
+    _git(repo, "config", "--unset", "user.name")
+    empty = tmp_path / "empty-gitconfig"
+    empty.write_text("", encoding="utf-8")
+    for name in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    baseline = patches.workspace_baseline(repo)
+    assert len(baseline) == 40, "baseline commit could not be created"
+
+    first = manager.prepare(repo, task_id=14, run_id=1)
+    (Path(first) / "one.py").write_text("ONE = 1\n", encoding="utf-8")
+    patch_one = patches.extract(repo, first)
+    assert patch_one.ok, patch_one.error
+    assert integration.apply_patch(repo, patch_one.text, scope=Scope()).ok
+
+    second = manager.prepare(repo, task_id=14, run_id=2)
+    (Path(second) / "two.py").write_text("TWO = 2\n", encoding="utf-8")
+    patch_two = patches.extract(repo, second)
+    assert patch_two.ok, patch_two.error
+    # The first agent's file is already integrated: not re-emitted.
+    assert patch_two.files == ["two.py"], patch_two.files
+    assert integration.apply_patch(repo, patch_two.text, scope=Scope()).ok
+
+
+def test_extract_refuses_a_missing_baseline(repo, monkeypatch):
+    """A baseline failure must surface, never quietly become a HEAD diff."""
+    monkeypatch.setattr(patches, "workspace_baseline", lambda _canonical: "")
+    workspace = manager.prepare(repo, task_id=15, run_id=1)
+    (Path(workspace) / "one.py").write_text("ONE = 1\n", encoding="utf-8")
+    result = patches.extract(repo, workspace)
+    assert result.ok is False
+    assert "baseline" in result.error
+    assert result.text == ""
+
+
 def test_cleanup_only_removes_agent_directories(repo):
     workspace = manager.prepare(repo, task_id=13, run_id=1)
     manager.cleanup(workspace)
