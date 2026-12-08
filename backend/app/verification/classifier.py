@@ -26,16 +26,22 @@ _FIXER_FOR_CHECK = {
 
 
 def responsible_agent(check: dict, *, default: str = "issue_fixer") -> str:
-    """The agent type that should own a failed check."""
+    """The modifying agent that should own a failed check.
+
+    Known checks map explicitly (that map is a statement about which specialist
+    can repair that check). An unknown check is routed from its full context —
+    name, detail, evidence, affected paths — by the same deterministic router
+    the review findings use, so nothing falls back to "whoever ran last".
+    """
     name = str((check or {}).get("name") or "")
     if name in _FIXER_FOR_CHECK:
         return _FIXER_FOR_CHECK[name]
-    detail = str((check or {}).get("detail") or "").lower()
-    if ".github/workflows" in detail or "workflow" in detail:
-        return "cicd_fixer"
-    if "test" in detail:
-        return "test_engineer"
-    return default
+    from app.agents import routing as _routing
+
+    try:
+        return _routing.route(_routing.FindingContext.from_check(check)).actor
+    except Exception:
+        return default
 
 
 def feedback_for(check: dict) -> str:

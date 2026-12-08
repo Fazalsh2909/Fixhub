@@ -284,6 +284,11 @@ _ACCEPTANCE = {
 }
 
 
+def acceptance_for(agent_type: str) -> tuple[str, ...]:
+    """The acceptance criteria a reassigned assignment inherits."""
+    return tuple(_ACCEPTANCE.get(agent_type, ("Work is complete",)))
+
+
 def scope_for(agent_type: str, profile: TaskProfile) -> dict:
     """The paths and actions one agent type may touch for this task."""
     baseline_actions = ["push_to_remote", "create_pull_request", "rotate_secrets"]

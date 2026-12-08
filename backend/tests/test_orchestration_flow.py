@@ -50,6 +50,43 @@ BLOCK = json.dumps(
 )
 
 
+CI_BLOCK = json.dumps(
+    {
+        "decision": "REQUEST_REVISION",
+        "summary": "the pipeline configuration still cannot install the pin",
+        "findings": [
+            {
+                "severity": "major",
+                "category": "pipeline",
+                "message": "the CI job cannot install the pinned requirement",
+                "paths": ["requirements.txt"],
+                "evidence": "the install step exits 1 in the workflow",
+                "suggestion": "pin an installable requirement",
+            }
+        ],
+        "scope_compliant": True,
+    }
+)
+SECURITY_BLOCK = json.dumps(
+    {
+        "decision": "REQUEST_REVISION",
+        "summary": "the change can leak a credential",
+        "findings": [
+            {
+                "severity": "blocker",
+                # Deliberately the wrong label: the description must win.
+                "category": "correctness",
+                "message": "the authorization token is written to the log",
+                "paths": ["calc.py"],
+                "evidence": "the log line contains the installation token",
+                "suggestion": "redact the token",
+            }
+        ],
+        "scope_compliant": True,
+    }
+)
+
+
 def _git(path, *args):
     result = subprocess.run(
         ["git", *args], cwd=str(path), capture_output=True, text=True, timeout=60
@@ -90,6 +127,20 @@ def _agent_type(system_prompt):
     return match.group(1) if match else ""
 
 
+def _agent_events(db, task_id, type_suffix):
+    """Decoded AGENT_* task events of one type, in order."""
+    out = []
+    rows = db.query(TaskEvent).filter_by(task_id=task_id).all()
+    for row in rows:
+        if row.type != f"AGENT_{type_suffix}":
+            continue
+        try:
+            out.append(json.loads(row.data_json or "{}"))
+        except ValueError:
+            out.append({})
+    return out
+
+
 def _result(summary, tool_calls=1):
     return SimpleNamespace(
         finished=True,
@@ -105,15 +156,48 @@ def _default_fix(workspace, attempt):
     (Path(workspace) / "calc.py").write_text(FIXED, encoding="utf-8")
 
 
-def _stub_agents(monkeypatch, *, fix=None, review=APPROVE, command="python -m pytest -q test_calc.py"):
-    """Replace the model loop with a scripted, deterministic agent runtime."""
-    counts = {"issue_fixer": 0}
+def _default_cicd_fix(workspace, attempt):
+    (Path(workspace) / "requirements.txt").write_text(
+        "httpx==0.27.0\n", encoding="utf-8"
+    )
+
+
+def _stub_agents(
+    monkeypatch, *, fix=None, review=APPROVE, command="python -m pytest -q test_calc.py"
+):
+    """Replace the model loop with a scripted, deterministic agent runtime.
+
+    `fix` is a callable for the application fixer, or a mapping of agent_type to
+    a callable (so a reassigned specialist can do real work). `review` is a
+    verdict payload, a sequence of them, or a callable receiving that reviewer
+    agent's 0-based invocation count — which lets a test block the first review
+    round and approve later ones.
+    """
+    counts: dict[str, int] = {"issue_fixer": 0}
+    verdicts: dict[str, int] = {}
+
+    def _writer(kind):
+        if isinstance(fix, dict):
+            return fix.get(kind)
+        if kind == "issue_fixer":
+            return fix or _default_fix
+        if kind == "cicd_fixer":
+            return _default_cicd_fix
+        return None
 
     def fake_run_agent(**kwargs):
         kind = _agent_type(kwargs.get("system_prompt"))
         workspace = Path(kwargs["workspace"])
         on_tool = kwargs.get("on_tool")
-        if kind == "code_reviewer":
+        if kind in ("code_reviewer", "security_reviewer"):
+            index = verdicts.get(kind, 0)
+            verdicts[kind] = index + 1
+            if callable(review):
+                payload = review(index)
+            elif isinstance(review, (list, tuple)):
+                payload = review[min(index, len(review) - 1)]
+            else:
+                payload = review
             if on_tool:
                 on_tool(
                     {
@@ -123,16 +207,19 @@ def _stub_agents(monkeypatch, *, fix=None, review=APPROVE, command="python -m py
                         "step": 1,
                     }
                 )
-            return _result(review)
+            return _result(payload)
         if kind == "investigator":
             return _result(
                 json.dumps({"root_cause": "add() subtracts", "handoff": "issue_fixer"})
             )
         if kind == "test_engineer":
+            counts["test_engineer"] = counts.get("test_engineer", 0) + 1
             return _result(json.dumps({"root_cause": "test coverage gap"}))
-        if kind == "issue_fixer":
-            counts["issue_fixer"] += 1
-            (fix or _default_fix)(workspace, counts["issue_fixer"])
+        if kind in ("issue_fixer", "cicd_fixer"):
+            counts[kind] = counts.get(kind, 0) + 1
+            writer = _writer(kind)
+            if writer is not None:
+                writer(workspace, counts[kind])
             if on_tool:
                 on_tool(
                     {
@@ -180,6 +267,7 @@ def _settings(monkeypatch, tmp_path, mode="multi"):
     monkeypatch.setattr(settings, "WORKSPACE_ROOT", str(tmp_path / "workspaces"))
     monkeypatch.setattr(settings, "ARTIFACT_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setattr(settings, "EXECUTION_MODE", mode)
+    monkeypatch.setattr(settings, "MULTI_AGENT_REASSIGN", 1)
     for name in (
         "VERIFICATION_LINT_CMD",
         "VERIFICATION_TYPE_CMD",
@@ -303,7 +391,118 @@ def test_persistent_review_block_escalates_without_publishing(db, tmp_path, monk
     assert orchestration.status == "NEEDS_HUMAN"
     assert orchestration.revision_rounds == settings.MULTI_AGENT_MAX_REVISIONS
     assert db.query(VerificationRun).count() == 0
-    assert counts["issue_fixer"] == settings.MULTI_AGENT_MAX_REVISIONS + 1
+    # The finding is owned by the test engineer, which this plan did not include.
+    # It is reassigned there; the implementer is never re-opened as a stand-in.
+    assert counts["issue_fixer"] == 1
+    assert counts.get("test_engineer", 0) >= 1
+    assignments = db.query(AgentAssignment).filter_by(task_id=task.id).all()
+    assert {"issue_fixer", "test_engineer"} <= {a.agent_type for a in assignments}
+    routed = _agent_events(db, task.id, "REVISION_ROUTED")
+    assert routed, "the revision routing was not recorded"
+    assert all(event["actor"] == "test_engineer" for event in routed)
+
+
+def test_review_finding_reassigns_to_the_specialist_that_owns_it(
+    db, tmp_path, monkeypatch
+):
+    """A pipeline finding goes to the CI/CD fixer, which the plan omitted."""
+    _settings(monkeypatch, tmp_path)
+    remote = _fixture_repo(tmp_path)
+    task = _task(db)
+    counts = _stub_agents(
+        monkeypatch, review=lambda index: CI_BLOCK if index == 0 else APPROVE
+    )
+
+    out = _svc.run_task_inline(task.id, source=remote)
+
+    assert out["status"] == "COMPLETED", out
+    db.expire_all()
+    assert counts.get("cicd_fixer", 0) == 1, "the CI/CD fixer never ran"
+    assignments = db.query(AgentAssignment).filter_by(task_id=task.id).all()
+    cicd = [a for a in assignments if a.agent_type == "cicd_fixer"]
+    assert len(cicd) == 1
+    assert int(cicd[0].revision) == 1
+    routed = _agent_events(db, task.id, "REVISION_ROUTED")
+    assert routed, "routing was not recorded"
+    assert routed[0]["owner"] == "cicd_fixer"
+    assert routed[0]["actor"] == "cicd_fixer"
+    assert routed[0]["mode"] == "reassigned"
+    assert routed[0]["assignment_id"] == int(cicd[0].id)
+    row = db.query(Task).filter(Task.id == task.id).one()
+    assert row.commit_sha
+    # The published branch really carries the reassigned specialist's change
+    # (the canonical workspace itself is destroyed after a successful publish).
+    tree = subprocess.run(
+        ["git", "--git-dir", remote, "ls-tree", "-r", "--name-only", row.branch],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "requirements.txt" in tree.stdout
+
+
+def test_missing_specialist_escalates_instead_of_using_an_unrelated_agent(
+    db, tmp_path, monkeypatch
+):
+    """With reassignment disabled, a missing owner is an explicit escalation."""
+    _settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "MULTI_AGENT_REASSIGN", 0)
+    remote = _fixture_repo(tmp_path)
+    task = _task(db)
+    counts = _stub_agents(monkeypatch, review=CI_BLOCK)
+
+    out = _svc.run_task_inline(task.id, source=remote)
+
+    assert out["status"] == "NEEDS_REVIEW", out
+    db.expire_all()
+    assert counts["issue_fixer"] == 1, "an unrelated specialist was re-opened"
+    assert db.query(Task).filter(Task.id == task.id).one().commit_sha in (None, "")
+    orchestration = db.query(OrchestrationRun).filter_by(task_id=task.id).one()
+    assert orchestration.status == "NEEDS_HUMAN"
+    assert "replanning" in (orchestration.error or "").lower()
+    assert "cicd_fixer" in (orchestration.error or "")
+    assert (
+        db.query(AgentAssignment)
+        .filter_by(task_id=task.id, agent_type="cicd_fixer")
+        .count()
+        == 0
+    )
+
+
+def test_security_finding_demands_the_security_reviewer_attestation(
+    db, tmp_path, monkeypatch
+):
+    """A security finding is owned by the security reviewer, fixed by the
+    implementer, and cannot be approved without the reviewer's attestation."""
+    _settings(monkeypatch, tmp_path)
+    remote = _fixture_repo(tmp_path)
+    task = _task(db)
+    state = {"blocked": False}
+
+    def review(index):
+        if not state["blocked"]:
+            state["blocked"] = True
+            return SECURITY_BLOCK
+        return APPROVE
+
+    counts = _stub_agents(monkeypatch, review=review)
+
+    out = _svc.run_task_inline(task.id, source=remote)
+
+    assert out["status"] == "COMPLETED", out
+    db.expire_all()
+    routed = _agent_events(db, task.id, "REVISION_ROUTED")
+    assert routed, "routing was not recorded"
+    assert routed[0]["owner"] == "security_reviewer", routed[0]
+    assert routed[0]["actor"] == "issue_fixer"
+    assert routed[0]["requires_attestation"] is True
+    assert routed[0]["mode"] == "assigned+attestation"
+    runs = db.query(AgentRun).filter_by(task_id=task.id).all()
+    assert any(
+        run.agent_type == "security_reviewer" and run.status == "COMPLETED"
+        for run in runs
+    ), "the security reviewer never attested the fix"
+    assert counts["issue_fixer"] >= 2
 
 
 def test_firecracker_backend_refuses_multi_agent_execution(db, tmp_path, monkeypatch):

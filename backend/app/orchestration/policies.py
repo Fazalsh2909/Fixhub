@@ -55,6 +55,13 @@ def max_assignments() -> int:
     return max(1, int(settings.MULTI_AGENT_MAX_ASSIGNMENTS))
 
 
+def reassign_allowed() -> bool:
+    """Whether a finding may create one bounded reassignment."""
+    from app.config import settings
+
+    return bool(int(getattr(settings, "MULTI_AGENT_REASSIGN", 1) or 0))
+
+
 def paths_require_evidence(paths) -> bool:
     """True when the change touches code (so a command must prove it).
 

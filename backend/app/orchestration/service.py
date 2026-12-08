@@ -19,6 +19,7 @@ from app.agent_reviews import service as review_service
 from app.agents import context as agent_context
 from app.agents import events as agent_events
 from app.agents import registry as agent_registry
+from app.agents import routing as _routing
 from app.agents import runtime as agent_runtime
 from app.agents.contracts import CommandEvidence, ExecutionPlanSpec, Scope
 from app.config import settings
@@ -27,7 +28,6 @@ from app.orchestration import planner as _planner
 from app.orchestration import policies as _policies
 from app.orchestration import scheduler as _scheduler
 from app.orchestration import state_machine as _state
-from app.verification import classifier as _classifier
 from app.verification import runner as _verification
 from app.workspaces import integration as _integration
 
@@ -244,7 +244,9 @@ def _integrate(db, *, rows, canonical: str, applied: set[int]) -> dict:
             continue
         text, checksum, agent_type = _patch_for(db, int(row.id))
         if not text:
-            applied.add(int(row.id))
+            # Nothing to integrate (yet). It is deliberately NOT marked applied:
+            # a reassigned agent has not run when the round starts, and its
+            # first patch must still be integrated when it appears.
             continue
         scope = agent_runtime.registry_contract(row).scope
         result = _integration.apply_patch(canonical, text, scope=scope)
@@ -273,40 +275,224 @@ def _integrate(db, *, rows, canonical: str, applied: set[int]) -> dict:
     }
 
 
-def _responsible_for(review) -> str:
-    """Which specialist owns the first actionable review finding.
+@dataclass
+class _RevisionRoute:
+    """Where one revision was routed, or why it could not be."""
 
-    A review that only says "tests are weak" should go back to the test
-    engineer, not to whoever happened to write the production code.
-    """
-    for finding in getattr(review, "findings", ()) or ():
-        category = str(getattr(finding, "category", "") or "").lower()
-        hint = category
-        if category in ("pipeline", "ci", "workflow"):
-            hint = f"{category} workflow .github/workflows"
-        agent = _classifier.responsible_agent({"name": category, "detail": hint})
-        if agent != "issue_fixer":
-            return agent
-    return "issue_fixer"
+    ok: bool = False
+    assignment: object | None = None
+    decision: object | None = None
+    mode: str = ""
+    reason: str = ""
+
+    @property
+    def attestation(self) -> bool:
+        return bool(getattr(self.decision, "requires_attestation", False))
 
 
-def _reset_for_feedback(db, rows, *, agent_type: str, feedback: list[str], revision: int):
-    """Re-open only the responsible assignment; completed work is reused."""
-    modifying = [r for r in rows if agent_registry.get(r.agent_type).modifying]
-    target = next((r for r in modifying if r.agent_type == agent_type), None)
-    if target is None and modifying:
-        target = modifying[-1]
-    if target is None:
-        return None
-    _assignments.reset_for_revision(
-        db, target, revision=int(revision), error="; ".join(feedback[:3])
+def _review_route(review) -> "_routing.RouteDecision":
+    """Route the review's first actionable finding, using its full context."""
+    findings = list(getattr(review, "findings", ()) or ())
+    chosen = next((f for f in findings if getattr(f, "blocking", False)), None)
+    if chosen is None and findings:
+        chosen = findings[0]
+    if chosen is not None:
+        return _routing.route(_routing.FindingContext.from_review_finding(chosen))
+    return _routing.route(
+        _routing.FindingContext.from_text(
+            "review requested a revision without a finding",
+            str(getattr(review, "summary", "") or ""),
+            category="review",
+        )
     )
+
+
+def _verification_route(verification) -> "_routing.RouteDecision":
+    """Route a failed verification from its first concrete failure."""
+    failures = list(getattr(verification, "failures", ()) or ())
+    if failures:
+        return _routing.route(_routing.FindingContext.from_check(failures[0]))
+    return _routing.route(
+        _routing.FindingContext.from_text(
+            "mandatory verification failed",
+            str(getattr(verification, "status", "") or ""),
+            category="correctness",
+        )
+    )
+
+
+def _reassign(
+    db,
+    *,
+    task,
+    orchestration_id: int,
+    actor: str,
+    decision,
+    feedback: list[str],
+    revision: int,
+    base_commit: str,
+    profile,
+):
+    """Create the one bounded reassignment the policy allows for this round."""
+    from app.agents.contracts import Scope
+
+    scope_spec = _planner.scope_for(actor, profile)
+    scope = Scope(
+        allowed_paths=tuple(scope_spec.get("allowed_paths") or ("**",)),
+        forbidden_paths=tuple(
+            dict.fromkeys(
+                (".git/**", *(scope_spec.get("forbidden_paths") or ()))
+            )
+        ),
+        forbidden_actions=tuple(scope_spec.get("forbidden_actions") or ()),
+    )
+    detail = feedback[0][:1200] if feedback else ""
+    objective = (
+        f"Reassigned revision {int(revision)}: {decision.owner} owns this "
+        f"finding ({decision.reason}). Change only what the finding requires. "
+        f"{detail}"
+    )[:4000]
+    return _assignments.create(
+        db,
+        task_id=int(task.id),
+        orchestration_id=orchestration_id,
+        agent_type=actor,
+        objective=objective,
+        scope=scope,
+        acceptance=_planner.acceptance_for(actor),
+        base_commit=base_commit,
+        revision=int(revision),
+        tag=f"reassign-r{int(revision)}",
+    )
+
+
+def _route_revision(
+    db,
+    *,
+    task,
+    rows,
+    profile,
+    decision,
+    feedback: list[str],
+    revision: int,
+    base_commit: str,
+    orchestration_id: int,
+) -> _RevisionRoute:
+    """Send a revision to the specialist that owns the finding, or refuse.
+
+    There is no fallback to "the last modifying assignment": re-opening an
+    unrelated specialist would attribute the fix to an agent that does not own
+    the problem. When the owner's implementer is not part of the plan the
+    revision is either a bounded, explicitly recorded reassignment or an
+    escalation that asks for replanning.
+    """
+    actor = str(getattr(decision, "actor", "") or "")
     try:
-        target.status = "PENDING"
-        db.commit()
+        agent_registry.get(actor)
     except Exception:
-        db.rollback()
-    return target
+        return _RevisionRoute(
+            decision=decision,
+            reason=(
+                f"revision_routing_failed: {actor or 'no actor'} is not a "
+                "registered agent; the plan must be rebuilt"
+            ),
+        )
+    if not agent_registry.get(actor).modifying:
+        return _RevisionRoute(
+            decision=decision,
+            reason=(
+                f"revision_routing_failed: {actor} cannot modify code, so the "
+                "finding cannot be revised by it; replanning is required"
+            ),
+        )
+    target = next((r for r in rows if str(r.agent_type) == actor), None)
+    mode = "assigned"
+    if target is None:
+        if not _policies.reassign_allowed():
+            return _RevisionRoute(
+                decision=decision,
+                reason=(
+                    f"revision_required_specialist_unavailable: "
+                    f"{decision.owner} owns this finding, {actor} is not part of "
+                    "the plan, and bounded reassignment is disabled "
+                    "(MULTI_AGENT_REASSIGN=0); replanning is required"
+                ),
+            )
+        if len(rows) >= _policies.max_assignments():
+            return _RevisionRoute(
+                decision=decision,
+                reason=(
+                    f"revision_required_specialist_unavailable: "
+                    f"{decision.owner} owns this finding and {actor} is not part "
+                    f"of the plan; the assignment cap "
+                    f"({_policies.max_assignments()}) leaves no room for a "
+                    "bounded reassignment, so replanning is required"
+                ),
+            )
+        target = _reassign(
+            db,
+            task=task,
+            orchestration_id=orchestration_id,
+            actor=actor,
+            decision=decision,
+            feedback=feedback,
+            revision=revision,
+            base_commit=base_commit,
+            profile=profile,
+        )
+        rows.append(target)
+        mode = "reassigned"
+    if not _assignments.reset_for_revision(
+        db, target, revision=int(revision), error="; ".join(feedback[:3])
+    ):
+        return _RevisionRoute(
+            decision=decision,
+            reason=(
+                f"revision_routing_failed: {actor} could not be re-opened for "
+                "another attempt; replanning is required"
+            ),
+        )
+    return _RevisionRoute(
+        ok=True,
+        assignment=target,
+        decision=decision,
+        mode=mode + ("+attestation" if decision.requires_attestation else ""),
+    )
+
+
+def _emit_revision_route(
+    db, *, task_id: int, route: _RevisionRoute, feedback: list[str]
+) -> None:
+    """Record why the revision went where it went (auditable, not inferred)."""
+    decision = route.decision
+    agent_events.emit(
+        db,
+        task_id=int(task_id),
+        type_="REVISION_ROUTED",
+        data={
+            "owner": str(getattr(decision, "owner", "")),
+            "actor": str(getattr(decision, "actor", "")),
+            "mode": route.mode,
+            "assignment_id": int(getattr(route.assignment, "id", 0) or 0),
+            "requires_attestation": bool(getattr(decision, "requires_attestation", False)),
+            "reason": str(getattr(decision, "reason", ""))[:400],
+            "signals": list(getattr(decision, "signals", ()) or ())[:12],
+            "scores": {
+                str(k): int(v)
+                for k, v in (getattr(decision, "scores", ()) or ())
+            },
+            "feedback": list(feedback[:3]),
+        },
+    )
+
+
+def _reviewer_set(profile, required) -> list[str]:
+    """Reviewers for the next round, including any demanded attestation."""
+    agents = list(review_policies.reviewer_agents(profile))
+    for agent in ("security_reviewer", "code_reviewer"):
+        if agent in (required or ()) and agent not in agents:
+            agents.insert(0, agent)
+    return agents
 
 
 def _escalate(db, run, *, reason: str) -> OrchestrationOutcome:
@@ -477,6 +663,9 @@ def run_multi_agent(
     applied: set[int] = set()
     last_review = None
     last_outcomes: dict = {}
+    # Reviewers demanded by routing (a security finding requires the security
+    # reviewer to attest the fix, even on a task that did not plan for one).
+    required_reviewers: set[str] = set()
 
     while True:
         if _cancelled(is_cancelled):
@@ -544,16 +733,27 @@ def run_multi_agent(
                 expect={"AGENT_REVIEW"},
                 revision_rounds=attempt,
             )
-            target = _reset_for_feedback(
+            route = _route_revision(
                 db,
-                rows,
-                agent_type=integration["agent_type"],
+                task=task,
+                rows=rows,
+                profile=profile,
+                decision=_routing.for_agent(
+                    str(integration["agent_type"]),
+                    reason="the patch it produced could not be applied",
+                ),
                 feedback=feedback,
                 revision=attempt,
+                base_commit=knowledge.base_commit,
+                orchestration_id=int(run.id),
             )
-            if target is not None:
-                # Re-integrate this assignment's NEW patch next round.
-                applied.discard(int(target.id))
+            if not route.ok:
+                return _escalate(db, run, reason=route.reason)
+            # Re-integrate this assignment's NEW patch next round.
+            applied.discard(int(route.assignment.id))
+            _emit_revision_route(
+                db, task_id=int(task.id), route=route, feedback=feedback
+            )
             _state.transition(db, run, "AGENTS_RUNNING", expect={"REVISION_REQUIRED"})
             continue
 
@@ -567,6 +767,7 @@ def run_multi_agent(
             base_commit=knowledge.base_commit,
             round_no=attempt + 1,
             profile=profile,
+            reviewers=_reviewer_set(profile, required_reviewers),
             llm_scope=llm_scope,
             provider=provider,
             model=model,
@@ -692,15 +893,25 @@ def run_multi_agent(
             knowledge.review_findings = tuple(
                 list(knowledge.review_findings) + feedback
             )[-10:]
-            target = _reset_for_feedback(
+            route = _route_revision(
                 db,
-                rows,
-                agent_type=verification.responsible_agent(),
+                task=task,
+                rows=rows,
+                profile=profile,
+                decision=_verification_route(verification),
                 feedback=feedback,
                 revision=attempt,
+                base_commit=knowledge.base_commit,
+                orchestration_id=int(run.id),
             )
-            if target is not None:
-                applied.discard(int(target.id))
+            if not route.ok:
+                return _escalate(db, run, reason=route.reason)
+            if route.attestation:
+                required_reviewers.add("security_reviewer")
+            applied.discard(int(route.assignment.id))
+            _emit_revision_route(
+                db, task_id=int(task.id), route=route, feedback=feedback
+            )
             _state.transition(
                 db,
                 run,
@@ -730,15 +941,23 @@ def run_multi_agent(
             expect={"AGENT_REVIEW"},
             revision_rounds=attempt,
         )
-        target = _reset_for_feedback(
+        route = _route_revision(
             db,
-            rows,
-            agent_type=_responsible_for(last_review),
+            task=task,
+            rows=rows,
+            profile=profile,
+            decision=_review_route(last_review),
             feedback=feedback,
             revision=attempt,
+            base_commit=knowledge.base_commit,
+            orchestration_id=int(run.id),
         )
-        if target is not None:
-            applied.discard(int(target.id))
+        if not route.ok:
+            return _escalate(db, run, reason=route.reason)
+        if route.attestation:
+            required_reviewers.add("security_reviewer")
+        applied.discard(int(route.assignment.id))
+        _emit_revision_route(db, task_id=int(task.id), route=route, feedback=feedback)
         _state.transition(db, run, "AGENTS_RUNNING", expect={"REVISION_REQUIRED"})
 
     # Unreachable: every path through the orchestration loop returns explicitly.

@@ -315,6 +315,11 @@ class Settings(BaseSettings):
     # the canonical workspace). Independent read-only assignments may still run
     # concurrently up to MULTI_AGENT_PARALLELISM.
     MULTI_AGENT_PARALLEL_WRITES: int = 0
+    # 1 = a review/verification finding owned by a specialist that is not in the
+    # plan may create ONE bounded reassignment for that specialist (bounded by
+    # MULTI_AGENT_MAX_ASSIGNMENTS and the revision budget). 0 = never invent an
+    # assignment: the orchestration escalates and asks for replanning instead.
+    MULTI_AGENT_REASSIGN: int = 1
     # Per-assignment budgets. Deliberately generous: the loop's own stall and
     # repeat governors are what stop runaway exploration, not these caps.
     AGENT_MAX_MODEL_CALLS: int = 60
@@ -509,6 +514,12 @@ def validate_execution_mode(s=None) -> None:
         raise ValueError(
             f"MULTI_AGENT_MAX_REVISIONS must be >= 0 (got {revisions})"
         )
+    try:
+        reassign = int(getattr(cfg, "MULTI_AGENT_REASSIGN", 1))
+    except (TypeError, ValueError):
+        raise ValueError("MULTI_AGENT_REASSIGN must be 0 or 1") from None
+    if reassign not in (0, 1):
+        raise ValueError(f"MULTI_AGENT_REASSIGN must be 0 or 1 (got {reassign})")
 
 
 def active_llm() -> tuple[str, str, str]:

@@ -44,15 +44,16 @@ class AgentBudget:
         return budget
 
     def validate(self) -> None:
-        for name in (
-            "max_model_calls",
-            "max_tool_calls",
-            "max_runtime_s",
-            "max_tokens",
-            "max_commands",
-        ):
+        # A read-only agent legitimately has no tools and no commands (the
+        # security reviewer has max_commands=0); zero means "none allowed" and
+        # `can_run_command()` then always refuses. A run with no model calls or
+        # no runtime is meaningless, so those stay strictly positive.
+        for name in ("max_model_calls", "max_runtime_s", "max_tokens"):
             if int(getattr(self, name)) <= 0:
                 raise ValueError(f"budget.{name} must be > 0")
+        for name in ("max_tool_calls", "max_commands"):
+            if int(getattr(self, name)) < 0:
+                raise ValueError(f"budget.{name} must be >= 0")
         if int(self.max_revisions) < 0:
             raise ValueError("budget.max_revisions must be >= 0")
         if int(self.max_child_assignments) < 0:
