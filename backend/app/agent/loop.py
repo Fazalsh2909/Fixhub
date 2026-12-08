@@ -70,6 +70,12 @@ def run_agent(
     deadline_mono: float | None = None,
     lease_guard=None,
     request_guard=None,
+    system_prompt: str | None = None,
+    first_message: str | None = None,
+    allowed_tools=None,
+    tool_policy=None,
+    max_iterations: int | None = None,
+    max_tool_calls: int | None = None,
 ) -> LoopResult:
     """Run the deterministic observe -> reason -> act loop.
 
@@ -90,6 +96,12 @@ def run_agent(
     allowed or a non-empty limit reason when the per-user budget is spent.
     On a limit the loop stops with ``LoopResult.usage_limited=True`` without
     making the call.
+
+    Multi-agent parameters (all optional; leaving them unset reproduces the
+    single-agent behaviour exactly): `system_prompt` and `first_message`
+    replace the built-in prompt and task message, `allowed_tools` narrows the
+    tool schema list, `tool_policy` re-checks every call server-side,
+    `max_iterations` / `max_tool_calls` apply per-assignment budgets.
     """
     from app.agent import context as _ctxmod
 
@@ -128,13 +140,30 @@ def run_agent(
         branch=ctx.branch,
         base_commit=ctx.base_commit,
     )
+    system_text = (
+        str(system_prompt)
+        if system_prompt is not None
+        else _prompt.SYSTEM_PROMPT.format(repository=repository)
+    )
+    first_text = (
+        str(first_message)
+        if first_message is not None
+        else _ctxmod.build_task_message(ctx)
+    )
     messages = [
-        {
-            "role": "system",
-            "content": _prompt.SYSTEM_PROMPT.format(repository=repository),
-        },
-        {"role": "user", "content": _ctxmod.build_task_message(ctx)},
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": first_text},
     ]
+    # Multi-agent: an agent only sees the tools its registry entry declares.
+    if allowed_tools is None:
+        tool_schemas = _tools.TOOL_SCHEMAS
+    else:
+        allowed_set = {str(name) for name in allowed_tools}
+        tool_schemas = [
+            schema
+            for schema in _tools.TOOL_SCHEMAS
+            if schema["function"]["name"] in allowed_set
+        ]
     events: list[dict] = []
     tool_calls = 0
     diagnosis = _diagnosis_brief(ctx)
@@ -190,6 +219,8 @@ def run_agent(
             iteration_limit,
             max(1, int(getattr(settings, "LLM_CI_MAX_ITERATIONS", 24))),
         )
+    if max_iterations is not None:
+        iteration_limit = max(1, min(iteration_limit, int(max_iterations)))
 
     governor = _Governor()
     # Honesty-guard flag: a degenerate stop may be re-asked once per run.
@@ -256,7 +287,7 @@ def run_agent(
                 events,
             )
         outbound = _window(messages, events, diagnosis)
-        assistant = _llm.chat_completion(outbound, tools=_tools.TOOL_SCHEMAS)
+        assistant = _llm.chat_completion(outbound, tools=tool_schemas)
         if not assistant.tool_calls:
             # Content-only reply ends the loop for every trigger. The loop
             # never coerces an edit and the summary makes no claim about the
@@ -315,6 +346,25 @@ def run_agent(
             }
         )
         for tc in assistant.tool_calls:
+            # Per-assignment tool budget: stop before executing, never after.
+            if max_tool_calls is not None and tool_calls >= int(max_tool_calls):
+                _emit(
+                    {
+                        "tool": "budget",
+                        "args": {"limit": int(max_tool_calls)},
+                        "ok": False,
+                        "blocked": True,
+                        "budget": True,
+                        "step": tool_calls,
+                    }
+                )
+                return LoopResult(
+                    False,
+                    "agent stopped: tool-call budget reached",
+                    iterations,
+                    tool_calls,
+                    events,
+                )
             if _cancelled():
                 return LoopResult(
                     False,
@@ -338,7 +388,12 @@ def run_agent(
                     cached
                     if cached is not None
                     else _compact_tool_result(
-                        tc.name, _execute(workspace, tc.name, args)
+                        tc.name,
+                        (
+                            _execute(workspace, tc.name, args)
+                            if tool_policy is None
+                            else _execute(workspace, tc.name, args, tool_policy)
+                        ),
                     )
                 )
                 meta = _parse_command_result(result) if tc.name == "run_command" else {}
@@ -999,7 +1054,16 @@ def _require(args: dict, *fields: str) -> str | None:
     return None
 
 
-def _execute(workspace: str, name: str, args: dict) -> str:
+def _execute(workspace: str, name: str, args: dict, policy=None) -> str:
+    """Dispatch one tool call, after the (optional) agent permission check.
+
+    `policy` is only passed by the multi-agent runtime; the single-agent path
+    calls with three arguments so its behaviour is byte-for-byte unchanged.
+    """
+    if policy is not None:
+        refusal = policy.check(name, args if isinstance(args, dict) else {})
+        if refusal:
+            return refusal
     fn = _tools.DISPATCH.get(name)
     if not fn:
         return f"ERROR: unknown tool: {name}"

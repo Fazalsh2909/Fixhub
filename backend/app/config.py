@@ -298,6 +298,45 @@ class Settings(BaseSettings):
     # cumulative budget (not the RQ kill) is what normally bounds agent work.
     JOB_TIMEOUT_S: int = 9000
 
+    # --- Multi-agent execution -------------------------------------------------
+    # single = the original one-agent path (default, unchanged behaviour).
+    # multi  = hierarchical orchestration (orchestration/service.py). The mode
+    # is persisted per task at creation, so a deployment rollback never
+    # switches a task that is already running.
+    EXECUTION_MODE: str = "single"  # single | multi
+    # policy = deterministic classification/routing (default, auditable, no
+    # extra provider calls); llm = let the orchestrator propose the plan from
+    # the compact task knowledge (validated and clamped by the same policies).
+    MULTI_AGENT_PLANNER: str = "policy"  # policy | llm
+    MULTI_AGENT_MAX_ASSIGNMENTS: int = 6
+    MULTI_AGENT_MAX_REVISIONS: int = 2
+    MULTI_AGENT_PARALLELISM: int = 2
+    # 0 = modifying assignments run one at a time (each in its own copy, never
+    # the canonical workspace). Independent read-only assignments may still run
+    # concurrently up to MULTI_AGENT_PARALLELISM.
+    MULTI_AGENT_PARALLEL_WRITES: int = 0
+    # Per-assignment budgets. Deliberately generous: the loop's own stall and
+    # repeat governors are what stop runaway exploration, not these caps.
+    AGENT_MAX_MODEL_CALLS: int = 60
+    AGENT_MAX_TOOL_CALLS: int = 90
+    AGENT_MAX_RUNTIME_S: int = 900
+    AGENT_MAX_TOKENS: int = 400_000
+    AGENT_MAX_COMMANDS: int = 40
+    # Deterministic verification (Gate 2).
+    VERIFICATION_MAX_REPLAY_COMMANDS: int = 4
+    VERIFICATION_COMMAND_TIMEOUT_S: int = 600
+    VERIFICATION_BACKEND_TEST_CMD: str = ""
+    VERIFICATION_FRONTEND_TEST_CMD: str = ""
+    VERIFICATION_LINT_CMD: str = ""
+    VERIFICATION_TYPE_CMD: str = ""
+    VERIFICATION_BUILD_CMD: str = ""
+    VERIFICATION_DIFF_MAX_BYTES: int = 400_000
+    # Artifacts (patches, verification reports) live on disk, never in a column.
+    ARTIFACT_ROOT: str = "./artifacts"
+    ARTIFACT_MAX_BYTES: int = 2_000_000
+    # Agent workspaces share the host workspace root; cap the number kept.
+    MULTI_AGENT_MAX_WORKSPACES: int = 6
+
 
 settings = Settings()
 
@@ -429,6 +468,47 @@ def validate_usage_limits(s=None) -> None:
         )
     if problems:
         raise ValueError("unsafe usage-limit configuration: " + "; ".join(problems))
+
+
+def validate_execution_mode(s=None) -> None:
+    """Refuse an unknown execution mode or an unusable multi-agent budget.
+
+    Called at API/worker startup (main._enforce_production_guards and the dev
+    path) so a typo can never silently fall back to a mode nobody intended.
+    """
+    cfg = s if s is not None else settings
+    mode = str(getattr(cfg, "EXECUTION_MODE", "single") or "").strip().lower()
+    if mode not in ("single", "multi"):
+        raise ValueError(
+            f"unsupported EXECUTION_MODE={mode!r} (expected single|multi)"
+        )
+    planner = str(getattr(cfg, "MULTI_AGENT_PLANNER", "policy") or "").strip().lower()
+    if planner not in ("policy", "llm"):
+        raise ValueError(
+            f"unsupported MULTI_AGENT_PLANNER={planner!r} (expected policy|llm)"
+        )
+    positive = (
+        "MULTI_AGENT_MAX_ASSIGNMENTS",
+        "MULTI_AGENT_PARALLELISM",
+        "AGENT_MAX_MODEL_CALLS",
+        "AGENT_MAX_TOOL_CALLS",
+        "AGENT_MAX_RUNTIME_S",
+        "AGENT_MAX_TOKENS",
+        "AGENT_MAX_COMMANDS",
+        "VERIFICATION_COMMAND_TIMEOUT_S",
+    )
+    for name in positive:
+        try:
+            value = int(getattr(cfg, name))
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be an integer") from None
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0 (got {value})")
+    revisions = int(getattr(cfg, "MULTI_AGENT_MAX_REVISIONS", 0))
+    if revisions < 0:
+        raise ValueError(
+            f"MULTI_AGENT_MAX_REVISIONS must be >= 0 (got {revisions})"
+        )
 
 
 def active_llm() -> tuple[str, str, str]:

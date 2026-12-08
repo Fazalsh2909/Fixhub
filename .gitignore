@@ -3,6 +3,8 @@ __pycache__/
 *.db
 workspaces/
 test-workspaces/
+# Runtime workspace roots are ignored, but the application package is source.
+!backend/app/workspaces/
 .env
 *.pem
 *.key

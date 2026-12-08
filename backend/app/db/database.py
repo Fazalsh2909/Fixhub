@@ -95,6 +95,8 @@ _SCHEMA_PATCHES = {
         # Task 1.8: persisted run provenance (browser vs trusted automation).
         ("run_origin", "VARCHAR(16) NOT NULL DEFAULT 'automation'"),
         ("run_actor_id", "INTEGER REFERENCES users(id)"),
+        # Multi-agent: execution architecture chosen once per task.
+        ("execution_mode", "VARCHAR(16) NOT NULL DEFAULT 'single'"),
     ],
     "repositories": [
         ("owner_id", "INTEGER REFERENCES users(id)"),

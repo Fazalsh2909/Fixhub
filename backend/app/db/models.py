@@ -127,6 +127,14 @@ class Task(Base):
     run_actor_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"), nullable=True
     )
+    # Multi-agent: chosen once (at creation/claim) and never switched mid-run,
+    # so a rollback of EXECUTION_MODE cannot move a running task between
+    # architectures. Legacy rows default to the single-agent path.
+    # "" = not decided yet: the mode is chosen once, at first claim, from
+    # EXECUTION_MODE and then persisted so it can never switch mid-run.
+    execution_mode: Mapped[str] = mapped_column(
+        String(16), default="", server_default="single"
+    )
     # Phase 4: worker claim/lease. claimed_by identifies the worker (or "sync");
     # lease_expires_at bounds crash recovery; queue_job_id tracks the RQ job.
     claimed_by: Mapped[str] = mapped_column(String(64), default="")
@@ -445,3 +453,258 @@ class LLMUsage(Base):
     total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     success: Mapped[int] = mapped_column(Integer, default=0)
     error_category: Mapped[str] = mapped_column(String(64), default="")
+
+
+# --- Multi-agent execution ---------------------------------------------------
+# These tables are additive. Nothing in the single-agent path reads them; a
+# task created with execution_mode="single" never grows a row here.
+
+
+class OrchestrationRun(Base):
+    """One orchestrated execution of a task (inner state machine).
+
+    `status` uses the orchestration vocabulary (orchestration/state_machine.py)
+    while `Task.status` stays the outer, user-visible machine, so the existing
+    frontend, CI watcher and approval flow keep working unchanged.
+    """
+
+    __tablename__ = "orchestration_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("tasks.id"), unique=True, index=True
+    )
+    mode: Mapped[str] = mapped_column(String(16), default="multi")
+    status: Mapped[str] = mapped_column(String(24), default="RECEIVED", index=True)
+    plan_version: Mapped[int] = mapped_column(Integer, default=0)
+    revision_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    repair_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class ExecutionPlan(Base):
+    """Immutable, versioned plan for a task. Re-planning writes version+1."""
+
+    __tablename__ = "execution_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    orchestration_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orchestration_runs.id"), nullable=True, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    plan_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint("task_id", "version", name="uq_execution_plan_task_version"),
+    )
+
+
+class AgentAssignment(Base):
+    """A bounded, structured unit of work given to one specialist.
+
+    `dedupe_key` is unique: a replayed webhook, a retried queue job or a twin
+    scheduler tick collapses to the assignment that already exists instead of
+    creating duplicate work.
+    """
+
+    __tablename__ = "agent_assignments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    orchestration_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orchestration_runs.id"), nullable=True, index=True
+    )
+    # Plain integer, no FK: agent_runs.assignment_id already points here, and a
+    # second constraint would create a table-level cycle that SQLite cannot
+    # order for DDL. The value is still set and indexed by query.
+    parent_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    agent_type: Mapped[str] = mapped_column(String(32), index=True)
+    objective: Mapped[str] = mapped_column(Text, default="")
+    scope_json: Mapped[str] = mapped_column(Text, default="{}")
+    acceptance_json: Mapped[str] = mapped_column(Text, default="[]")
+    dependencies_json: Mapped[str] = mapped_column(Text, default="[]")
+    budget_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    base_commit: Mapped[str] = mapped_column(String(64), default="")
+    dedupe_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (
+        Index("ix_agent_assignments_dedupe_key", "dedupe_key", unique=True),
+        Index("ix_agent_assignments_task_status", "task_id", "status"),
+    )
+
+
+class AgentRun(Base):
+    """One execution of one agent (including review runs).
+
+    Token fields are nullable on purpose: a provider that omits usage is
+    recorded as unknown, never fabricated as zero.
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    orchestration_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orchestration_runs.id"), nullable=True, index=True
+    )
+    assignment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_assignments.id"), nullable=True, index=True
+    )
+    parent_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_runs.id"), nullable=True
+    )
+    agent_type: Mapped[str] = mapped_column(String(32), index=True)
+    role: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(16), default="QUEUED", index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(128), default="")
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    model_calls: Mapped[int] = mapped_column(Integer, default=0)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0)
+    commands_run: Mapped[int] = mapped_column(Integer, default=0)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stop_reason: Mapped[str] = mapped_column(String(64), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    workspace: Mapped[str] = mapped_column(String(512), default="")
+    patch_sha256: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (Index("ix_agent_runs_task_id_id", "task_id", "id"),)
+
+
+class AgentArtifact(Base):
+    """A produced artifact (patch, verification report) stored on disk.
+
+    Only a relative reference, checksum and size live in the database; content
+    stays under ARTIFACT_ROOT so a large log never inflates a row.
+    """
+
+    __tablename__ = "agent_artifacts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    agent_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_runs.id"), nullable=True, index=True
+    )
+    artifact_type: Mapped[str] = mapped_column(String(32), default="patch")
+    storage_ref: Mapped[str] = mapped_column(String(512), default="")
+    checksum: Mapped[str] = mapped_column(String(64), default="")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+
+class AgentReview(Base):
+    """A review decision over a specialist run (independent reviewer run)."""
+
+    __tablename__ = "agent_reviews"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    agent_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_runs.id"), nullable=True, index=True
+    )
+    reviewer_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_runs.id"), nullable=True
+    )
+    assignment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_assignments.id"), nullable=True
+    )
+    round: Mapped[int] = mapped_column(Integer, default=1)
+    decision: Mapped[str] = mapped_column(String(24), default="")
+    findings_json: Mapped[str] = mapped_column(Text, default="[]")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+
+class VerificationRun(Base):
+    """One deterministic verification attempt over the integrated workspace."""
+
+    __tablename__ = "verification_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    orchestration_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orchestration_runs.id"), nullable=True
+    )
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(16), default="RUNNING", index=True)
+    summary_json: Mapped[str] = mapped_column(Text, default="{}")
+    report_ref: Mapped[str] = mapped_column(String(512), default="")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+
+class AgentEvent(Base):
+    """Agent-scoped audit trail (tool calls, decisions, budget stops).
+
+    Important transitions are also mirrored into `task_events` so the existing
+    activity feed and SSE stream keep showing progress without a second model.
+    """
+
+    __tablename__ = "agent_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    agent_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_runs.id"), nullable=True, index=True
+    )
+    assignment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_assignments.id"), nullable=True
+    )
+    type: Mapped[str] = mapped_column(String(48), index=True)
+    data_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+
+    __table_args__ = (Index("ix_agent_events_task_poll", "task_id", "id"),)
