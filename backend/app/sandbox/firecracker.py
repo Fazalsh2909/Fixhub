@@ -81,13 +81,13 @@ _TASK_DIR_RE = re.compile(r"^task-(\d+)$")
 _RUN_DIR_RE = re.compile(r"^run-(\d+)$")
 _SNAPSHOT_DIR = "snapshot"
 
-# CID bands: canonical task, agent copy, shared snapshot. Distinct bands mean a
-# task VM and an agent VM can never be handed the same CID by construction
-# (the live-CID check in provision() still guards within a band).
-_CID_BAND_TASK = 25_000
-_CID_BAND_AGENT = 25_000
-_CID_AGENT_BASE = _CID_BASE + _CID_BAND_TASK
-_CID_SNAPSHOT_BASE = _CID_AGENT_BASE + _CID_BAND_AGENT
+# CID bands: canonical task VMs keep the historical formula
+# (`_CID_BASE + id % _CID_MOD`) untouched; agent copies and the shared snapshot
+# live in separate, non-overlapping ranges above it, so the three VM kinds can
+# never be handed the same CID by construction (the live-CID check in
+# provision() still guards collisions within a band).
+_CID_AGENT_BASE = 100_000
+_CID_SNAPSHOT_BASE = 200_000
 
 
 def _delegated() -> bool:
@@ -386,12 +386,14 @@ def _cid_for(task_id: int) -> int:
     """
     key = int(task_id)
     if key >= snapshot_slot_base():
-        cid = _CID_SNAPSHOT_BASE + (key % max(1, _MAX_VM_ID - _CID_SNAPSHOT_BASE))
+        cid = _CID_SNAPSHOT_BASE + (key % _CID_MOD)
     elif key >= agent_slot_base():
-        cid = _CID_AGENT_BASE + (key % _CID_BAND_AGENT)
+        cid = _CID_AGENT_BASE + (key % _CID_MOD)
     else:
-        cid = _CID_BASE + (key % _CID_BAND_TASK)
-    return int(cid) if 0 < cid < _CID_MAX else int(_CID_BASE + key % _CID_BAND_TASK)
+        cid = _CID_BASE + (key % _CID_MOD)
+    if cid >= _CID_MAX:
+        cid = _CID_BASE + (key % _CID_MOD)
+    return int(cid)
 
 
 def jail_id_for(task_id: int) -> str:
