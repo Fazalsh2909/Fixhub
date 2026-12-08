@@ -176,6 +176,14 @@ def _destroy_vm_resources(task_id: int) -> None:
         _fc.destroy(int(task_id))
     except Exception:
         pass
+    # Multi-agent: snapshot and agent-copy VMs are separate jails. A task that
+    # finished (or failed) must leave none of them running.
+    try:
+        from app.sandbox import firecracker as _fc
+
+        _fc.destroy_agent_vms(int(task_id))
+    except Exception:
+        pass
 
 
 def _cleanup(task_id: int) -> None:

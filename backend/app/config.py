@@ -320,6 +320,10 @@ class Settings(BaseSettings):
     # MULTI_AGENT_MAX_ASSIGNMENTS and the revision budget). 0 = never invent an
     # assignment: the orchestration escalates and asks for replanning instead.
     MULTI_AGENT_REASSIGN: int = 1
+    # 0 = refuse multi-agent on SANDBOX_BACKEND=firecracker (default; the path
+    # needs one microVM per agent workspace and is not yet verified on real KVM
+    # hardware). 1 = allow it after sandbox/firecracker.agent_vm_preflight().
+    MULTI_AGENT_FIRECRACKER: int = 0
     # Per-assignment budgets. Deliberately generous: the loop's own stall and
     # repeat governors are what stop runaway exploration, not these caps.
     AGENT_MAX_MODEL_CALLS: int = 60
@@ -520,6 +524,14 @@ def validate_execution_mode(s=None) -> None:
         raise ValueError("MULTI_AGENT_REASSIGN must be 0 or 1") from None
     if reassign not in (0, 1):
         raise ValueError(f"MULTI_AGENT_REASSIGN must be 0 or 1 (got {reassign})")
+    try:
+        fc_multi = int(getattr(cfg, "MULTI_AGENT_FIRECRACKER", 0))
+    except (TypeError, ValueError):
+        raise ValueError("MULTI_AGENT_FIRECRACKER must be 0 or 1") from None
+    if fc_multi not in (0, 1):
+        raise ValueError(
+            f"MULTI_AGENT_FIRECRACKER must be 0 or 1 (got {fc_multi})"
+        )
 
 
 def active_llm() -> tuple[str, str, str]:

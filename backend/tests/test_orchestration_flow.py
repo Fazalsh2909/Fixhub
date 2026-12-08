@@ -534,8 +534,56 @@ def test_orchestrator_refuses_firecracker_directly(db, tmp_path, monkeypatch):
     outcome = _orch.run_multi_agent(db, task=task, path=remote, ctx=None)
 
     assert outcome.status == "BLOCKED"
-    assert "host sandbox backend" in outcome.error
+    assert "MULTI_AGENT_FIRECRACKER" in outcome.error
     assert db.query(AgentRun).count() == 0
+
+
+def test_firecracker_multi_agent_is_refused_before_any_agent_runs(
+    db, tmp_path, monkeypatch
+):
+    """Even with the flag on, a host that cannot boot the task VM is refused."""
+    _settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "MULTI_AGENT_FIRECRACKER", 1)
+    remote = _fixture_repo(tmp_path)
+    task = _task(db)
+    import app.sandbox.backend as _backend
+
+    monkeypatch.setattr(_backend, "active_backend_name", lambda: "firecracker")
+
+    out = _svc.run_task_inline(task.id, source=remote)
+
+    assert out["status"] == "BLOCKED", out
+    assert "firecracker" in (out.get("error") or "").lower()
+    # Refused before any agent, patch or canonical-tree mutation.
+    assert db.query(AgentRun).count() == 0
+    assert db.query(OrchestrationRun).count() == 0
+
+
+def test_orchestrator_blocks_when_the_agent_vm_preflight_fails(
+    db, tmp_path, monkeypatch
+):
+    """The flag enables the path; the host preflight still decides."""
+    _settings(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "MULTI_AGENT_FIRECRACKER", 1)
+    remote = _fixture_repo(tmp_path)
+    task = _task(db)
+    import app.sandbox.backend as _backend
+    import app.sandbox.firecracker as _fc
+
+    from app.orchestration import service as _orch
+
+    monkeypatch.setattr(_backend, "active_backend_name", lambda: "firecracker")
+    monkeypatch.setattr(
+        _fc, "agent_vm_preflight", lambda: (False, "no /dev/kvm on this host")
+    )
+
+    outcome = _orch.run_multi_agent(db, task=task, path=remote, ctx=None)
+
+    assert outcome.status == "BLOCKED"
+    assert "preflight" in outcome.error.lower()
+    assert "no /dev/kvm" in outcome.error
+    assert db.query(AgentRun).count() == 0
+    assert db.query(OrchestrationRun).count() == 0
 
 
 def test_out_of_scope_write_never_reaches_the_tree(db, tmp_path, monkeypatch):

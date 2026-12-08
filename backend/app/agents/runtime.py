@@ -106,6 +106,48 @@ def _is_test_path(path: str) -> bool:
     return bool(_TEST_PATH.search(str(path or "")))
 
 
+def _remote_sandbox() -> bool:
+    """True when agent edits happen inside a microVM, not on the host copy."""
+    try:
+        from app.sandbox.backend import active_backend_name
+
+        return active_backend_name() == "firecracker"
+    except Exception:
+        return False
+
+
+def _sync_guest_edits(workspace: str) -> None:
+    """Reconcile a microVM's guest tree into its host workspace copy.
+
+    The patch is computed from the host copy, so this must succeed before
+    extraction. It raises on any failure: a silent failure would produce an
+    empty or stale patch that looks like "the agent changed nothing".
+    """
+    if not workspace or not _remote_sandbox():
+        return
+    from app.sandbox.backend import get_backend
+
+    backend = get_backend("firecracker")
+    sync = getattr(backend, "sync_to_host", None)
+    if sync is None:  # pragma: no cover - capability canary
+        raise RuntimeError(
+            "the active sandbox backend cannot return agent edits to the host"
+        )
+    sync(workspace)
+
+
+def _release_vm(workspace: str) -> None:
+    """Destroy the per-run microVM. Best effort: never raises."""
+    if not workspace or not _remote_sandbox():
+        return
+    try:
+        from app.sandbox.backend import get_backend
+
+        get_backend("firecracker").destroy(workspace)
+    except Exception:
+        pass
+
+
 def _assign_run_id(db, run) -> int:
     db.add(run)
     db.commit()
@@ -311,8 +353,17 @@ def run_assignment(
     patch = _patches.PatchResult()
     patch_meta: dict = {}
     if spec.modifying and result is not None and workspace:
+        synced = True
         try:
-            patch = _patches.extract(canonical, workspace)
+            # Firecracker: the agent's edits live in its own microVM, so yank
+            # them onto the host copy before diffing. A failed reconcile is an
+            # error, never an empty patch.
+            _sync_guest_edits(workspace)
+        except Exception as exc:
+            synced = False
+            error = error or f"guest result sync failed: {exc}"[:400]
+        try:
+            patch = _patches.extract(canonical, workspace) if synced else patch
             if patch.ok and not patch.is_empty:
                 stored = artifacts.write_text(
                     task_id=task.id,
@@ -387,7 +438,9 @@ def run_assignment(
         db.rollback()
 
     if spec.modifying and workspace:
-        # The patch artifact is the durable record; the copy is disposable.
+        # The patch artifact is the durable record; the copy (and the microVM
+        # that served it) are disposable.
+        _release_vm(workspace)
         _ws_manager.cleanup(workspace)
 
     _record_usage(db, task, provider, model, records, result, report)

@@ -39,6 +39,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import stat as _stat
@@ -63,6 +64,30 @@ _GUEST_AGENT_PORT = 5000
 _CID_BASE = 100
 _CID_MOD = 50000
 _CID_MAX = (1 << 32) - 1
+
+# --- Per-agent VM identity (multi-agent) -----------------------------------
+# Multi-agent work gives every modifying agent its own disposable workspace
+# copy and every read-only agent one shared snapshot. Each of those gets its
+# own microVM: the prison (jail id, netns/TAP, overlay, cgroup, vsock CID,
+# owner file) is still derived from a single integer by the code below, only
+# the KEY is finer-grained than "the task". The integer is allocated from a
+# reserved range so it can never collide with a real task id.
+_DEFAULT_AGENT_VM_ID_BASE = 100_000_000
+_AGENT_RUN_SPAN = 1_000_000_000  # run ids 1..999_999_999
+# fixhub-netd refuses task ids outside 1..2**31-1, and it derives interface
+# names and addresses from the id, so every VM key must stay in that range.
+_MAX_VM_ID = (1 << 31) - 1
+_TASK_DIR_RE = re.compile(r"^task-(\d+)$")
+_RUN_DIR_RE = re.compile(r"^run-(\d+)$")
+_SNAPSHOT_DIR = "snapshot"
+
+# CID bands: canonical task, agent copy, shared snapshot. Distinct bands mean a
+# task VM and an agent VM can never be handed the same CID by construction
+# (the live-CID check in provision() still guards within a band).
+_CID_BAND_TASK = 25_000
+_CID_BAND_AGENT = 25_000
+_CID_AGENT_BASE = _CID_BASE + _CID_BAND_TASK
+_CID_SNAPSHOT_BASE = _CID_AGENT_BASE + _CID_BAND_AGENT
 
 
 def _delegated() -> bool:
@@ -139,7 +164,9 @@ def _owner_file_for(task_id: int) -> str:
     return os.path.join(base, "firecracker", jail_id_for(task_id), "owner.json")
 
 
-def _write_owner(task_id: int, *, worker: str = "") -> dict:
+def _write_owner(
+    task_id: int, *, worker: str = "", parent_task_id: int | None = None
+) -> dict:
     """Claim a VM for this process (durable, cross-process visible)."""
     try:
         import getpass as _getpass
@@ -154,6 +181,9 @@ def _write_owner(task_id: int, *, worker: str = "") -> dict:
         "pid": os.getpid(),
         "pid_start": _pid_start(os.getpid()),
         "user": user,
+        # For an agent/snapshot VM the lease that protects it belongs to the
+        # task it was created for; the reaper resolves through this field.
+        "parent_task_id": int(parent_task_id or task_id),
         "heartbeat": time.time(),
     }
     try:
@@ -200,16 +230,26 @@ def _touch_owner(task_id: int) -> None:
 def _db_lease_live(task_id: int) -> bool | None:
     """True when the task row is RUNNING with an unexpired lease.
 
-    None when the database cannot answer (unknown — callers must then
-    require stronger local staleness before reaping). Never raises.
+    For an agent/snapshot VM the lease belongs to its parent task, resolved
+    through the durable owner record: a per-agent VM whose parent is still
+    running must never be reaped as an orphan.
+
+    None when the database (or the parent) cannot answer — callers must then
+    require stronger local staleness before reaping. Never raises.
     """
+    subject = int(task_id)
+    if subject >= agent_slot_base():
+        parent = parent_task_id_for(subject)
+        if parent is None:
+            return None  # cannot prove whose lease protects it: unknown
+        subject = parent
     try:
         from app.db.database import SessionLocal, utcnow
         from app.db.models import Task as _Task
 
         db = SessionLocal()
         try:
-            row = db.query(_Task).filter(_Task.id == int(task_id)).first()
+            row = db.query(_Task).filter(_Task.id == int(subject)).first()
             if row is None or row.status != "RUNNING":
                 return False
             lease = getattr(row, "lease_expires_at", None)
@@ -217,6 +257,13 @@ def _db_lease_live(task_id: int) -> bool | None:
                 return False
             now = utcnow()
             try:
+                # SQLite hands back naive datetimes; compare like with like so a
+                # live lease is never misread as expired (the reaper would then
+                # treat a running task's VM as an orphan).
+                if lease.tzinfo is None and now.tzinfo is not None:
+                    now = now.replace(tzinfo=None)
+                elif lease.tzinfo is not None and now.tzinfo is None:
+                    lease = lease.replace(tzinfo=now.tzinfo)
                 return bool(lease > now)
             except TypeError:
                 return False
@@ -262,16 +309,89 @@ def _cfg(name: str, default=""):
         return default
 
 
-def _cid_for(task_id: int) -> int:
-    """Deterministic guest CID configured into this task's vsock device.
+def agent_slot_base() -> int:
+    """First VM id reserved for agent copies (configurable, validated)."""
+    try:
+        base = int(_cfg("FC_AGENT_VM_ID_BASE", _DEFAULT_AGENT_VM_ID_BASE))
+    except (TypeError, ValueError):
+        return _DEFAULT_AGENT_VM_ID_BASE
+    if base < 2 or base + _AGENT_RUN_SPAN > _MAX_VM_ID:
+        return _DEFAULT_AGENT_VM_ID_BASE
+    return base
 
-    Host clients connect to the task's jailed Firecracker UDS; Firecracker
-    internally routes the requested port to this guest CID.
+
+def snapshot_slot_base() -> int:
+    """First VM id reserved for the shared read-only snapshot."""
+    return agent_slot_base() + _AGENT_RUN_SPAN
+
+
+def vm_id_fields(workspace: str) -> tuple[int, int] | None:
+    """(vm_id, parent_task_id) for a workspace this backend can host.
+
+    - `.../task-<id>`             -> (id, id)                  canonical tree
+    - `.../task-<id>/run-<r>`     -> (agent_base + r, id)      one agent copy
+    - `.../task-<id>/snapshot`    -> (snapshot_base + id, id)  shared snapshot
+
+    Anything else returns None: the backend then refuses, as before, instead of
+    silently running on a host path.
     """
-    cid = _CID_BASE + (int(task_id) % _CID_MOD)
-    if cid >= _CID_MAX:
-        cid = _CID_BASE + (cid % _CID_MOD)
-    return int(cid)
+    path = os.path.abspath(str(workspace or ""))
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return None
+    match = _TASK_DIR_RE.match(parts[-1])
+    if match:
+        task_id = int(match.group(1))
+        return (task_id, task_id) if task_id > 0 else None
+    if len(parts) < 2:
+        return None
+    parent_match = _TASK_DIR_RE.match(parts[-2])
+    if parent_match is None:
+        return None
+    parent = int(parent_match.group(1))
+    if parent <= 0:
+        return None
+    run_match = _RUN_DIR_RE.match(parts[-1])
+    if run_match:
+        run_id = int(run_match.group(1))
+        vm_id = agent_slot_base() + run_id
+        if run_id <= 0 or vm_id > _MAX_VM_ID:
+            return None
+        return (vm_id, parent)
+    if parts[-1] == _SNAPSHOT_DIR:
+        vm_id = snapshot_slot_base() + parent
+        if vm_id > _MAX_VM_ID:
+            return None
+        return (vm_id, parent)
+    return None
+
+
+def parent_task_id_for(vm_id: int) -> int | None:
+    """The task whose lease protects a VMs key (owner file is authoritative)."""
+    owner = _read_owner(int(vm_id)) or {}
+    try:
+        parent = int(owner.get("parent_task_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    return parent if parent > 0 else None
+
+
+def _cid_for(task_id: int) -> int:
+    """Deterministic guest CID configured into this VM's vsock device.
+
+    Host clients connect to the VM's jailed Firecracker UDS; Firecracker
+    internally routes the requested port to this guest CID. Canonical tasks,
+    agent copies and snapshots draw from separate bands so the three kinds can
+    never collide.
+    """
+    key = int(task_id)
+    if key >= snapshot_slot_base():
+        cid = _CID_SNAPSHOT_BASE + (key % max(1, _MAX_VM_ID - _CID_SNAPSHOT_BASE))
+    elif key >= agent_slot_base():
+        cid = _CID_AGENT_BASE + (key % _CID_BAND_AGENT)
+    else:
+        cid = _CID_BASE + (key % _CID_BAND_TASK)
+    return int(cid) if 0 < cid < _CID_MAX else int(_CID_BASE + key % _CID_BAND_TASK)
 
 
 def jail_id_for(task_id: int) -> str:
@@ -588,6 +708,10 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
     "crashed and reclaimable" without trusting its own memory.
     """
     task_id = int(task_id)
+    # The lease that protects this VM belongs to the task it serves, even when
+    # the VM itself is a per-agent copy or the shared snapshot.
+    fields = vm_id_fields(workspace)
+    parent_task_id = fields[1] if fields else task_id
     reused: "_VM | None" = None
     with _REG_LOCK:
         existing = _REG.get(task_id)
@@ -650,7 +774,9 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
                 _netd.prepare_jail(task_id)
             except _netd.NetdError as exc:
                 raise _host.SandboxBlockedError(f"jail prepare failed: {exc}")
-            _write_owner(task_id, worker=owner_worker)
+            _write_owner(
+                task_id, worker=owner_worker, parent_task_id=parent_task_id
+            )
             _prepare_overlay(overlay)
             _stage_boot_files(chroot, overlay, uid=uid, gid=gid, chown_files=False)
             try:
@@ -667,7 +793,9 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
         else:
             os.makedirs(chroot, exist_ok=True)
             os.chmod(chroot, 0o700)
-            _write_owner(task_id, worker=owner_worker)
+            _write_owner(
+                task_id, worker=owner_worker, parent_task_id=parent_task_id
+            )
             _prepare_overlay(overlay)
             _stage_boot_files(chroot, overlay, uid=uid, gid=gid)
             jailer_proc = _spawn_jailer(
@@ -1751,6 +1879,30 @@ def destroy(task_id: int) -> None:
             pass
 
 
+def destroy_agent_vms(task_id: int) -> int:
+    """Destroy the snapshot and agent-copy VMs of one task. Never raises.
+
+    The canonical task VM keeps its own lifecycle (`destroy(task_id)`); this only
+    reaps the extra VMs multi-agent execution creates, so a finished task never
+    leaves a jail, netns or cgroup behind.
+    """
+    tid = int(task_id)
+    targets: set[int] = {snapshot_slot_base() + tid}
+    with _REG_LOCK:
+        live = list(_REG)
+    for key in live:
+        if key >= agent_slot_base() and parent_task_id_for(key) == tid:
+            targets.add(int(key))
+    destroyed = 0
+    for key in sorted(targets):
+        try:
+            destroy(key)
+            destroyed += 1
+        except Exception:
+            continue
+    return destroyed
+
+
 def _owner_reclaimable(owner: dict | None, *, stale_s: int) -> bool:
     """Decide whether an on-disk VM may be reclaimed by THIS process.
 
@@ -1907,13 +2059,45 @@ def _cleanup_partial(task_id: int) -> None:
 
 
 def _task_id_from_workspace(workspace: str) -> int | None:
+    """The VM key for a workspace: canonical task, agent copy or snapshot."""
+    fields = vm_id_fields(workspace)
+    return fields[0] if fields else None
+
+
+def agent_vm_preflight() -> tuple[bool, str]:
+    """Whether this host can boot one microVM per agent workspace.
+
+    Deliberately strict and fail-closed: the multi-agent Firecracker path is
+    only enabled after this returns True on the real host, so an unsupported
+    host refuses (BLOCKED) instead of degrading to the host sandbox.
+    """
+    if os.name == "nt":
+        return False, "Windows has no KVM (run on the dedicated Linux/KVM host)"
+    if not os.path.exists("/dev/kvm"):
+        return False, "/dev/kvm is missing or not accessible"
     try:
-        base = os.path.basename(os.path.abspath(workspace))
-        if base.startswith("task-"):
-            return int(base.split("task-", 1)[1])
-    except (ValueError, IndexError):
-        pass
-    return None
+        _images.require_artifacts()
+    except Exception as exc:
+        return False, f"firecracker artifacts unavailable: {exc}"
+    if agent_slot_base() + _AGENT_RUN_SPAN > _MAX_VM_ID:
+        return False, "FC_AGENT_VM_ID_BASE leaves no room for per-agent VM ids"
+    if snapshot_slot_base() > _MAX_VM_ID:
+        return False, "the snapshot VM id range is out of bounds"
+    try:
+        delegated = _delegated()
+    except Exception:
+        delegated = False
+    if not delegated:
+        try:
+            privileged = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+        except Exception:
+            privileged = False
+        if not privileged:
+            return False, (
+                "needs fixhub-netd delegation (FC_NETD_SOCKET) or a root-run "
+                "sandbox host to create per-VM jails and networks"
+            )
+    return True, ""
 
 
 def _run_host_git(workspace: str, *args: str, cap: int = 8000) -> str:
@@ -2011,6 +2195,20 @@ class FirecrackerBackend:
         task_id = self._task_id_from_workspace(workspace)
         if task_id is not None:
             destroy(task_id)
+
+    def sync_to_host(self, workspace: str) -> dict:
+        """Reconcile this VM's guest tree onto its host workspace copy.
+
+        A multi-agent patch is computed from the HOST copy, so the guest's edits
+        must be transferred back before extraction. Fail-closed: a transfer
+        problem raises instead of producing an empty patch.
+        """
+        vm_id = self._task_id_from_workspace(workspace)
+        if vm_id is None:
+            raise _host.SandboxBlockedError(
+                "firecracker backend requires a task, agent or snapshot workspace"
+            )
+        return sync_guest_to_host(task_id=vm_id, workspace=workspace)
 
     # --- File ops over vsock (guest is authoritative when this backend is active) ---
     def _guest_call(self, workspace: str, request: dict, timeout_s: int = 30) -> dict:

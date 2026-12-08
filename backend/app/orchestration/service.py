@@ -549,19 +549,32 @@ def run_multi_agent(
     """Run the whole multi-agent pipeline for one claimed task."""
     from app.sandbox.backend import active_backend_name
 
-    # The Firecracker guest is provisioned per task from the canonical tree and
-    # is addressed by task id; isolated per-agent copies cannot share it. Refuse
-    # rather than silently downgrade isolation to the host backend.
+    # Firecracker: every agent workspace gets its OWN microVM (see
+    # sandbox/firecracker.vm_id_fields). That path is implemented but not yet
+    # verified on real KVM hardware, so it is gated off by default and requires
+    # an explicit flag plus a host preflight. Never silently downgrade to the
+    # host backend: refuse instead.
     if active_backend_name() == "firecracker":
-        return OrchestrationOutcome(
-            status=BLOCKED,
-            error=(
-                "multi-agent execution requires the host sandbox backend in this "
-                "release (SANDBOX_BACKEND=host): the per-task microVM is "
-                "provisioned from the canonical workspace and cannot host "
-                "isolated agent copies"
-            ),
-        )
+        if not bool(int(getattr(settings, "MULTI_AGENT_FIRECRACKER", 0) or 0)):
+            return OrchestrationOutcome(
+                status=BLOCKED,
+                error=(
+                    "multi-agent execution on the firecracker backend is gated "
+                    "off (MULTI_AGENT_FIRECRACKER=0): it needs one microVM per "
+                    "agent workspace and is not yet verified on a real KVM "
+                    "host. Use SANDBOX_BACKEND=host, run single-agent mode, or "
+                    "enable the flag on a host that passed the real-VM suite "
+                    "(docs/operations/multi-agent.md)."
+                ),
+            )
+        from app.sandbox import firecracker as _firecracker
+
+        ready, why = _firecracker.agent_vm_preflight()
+        if not ready:
+            return OrchestrationOutcome(
+                status=BLOCKED,
+                error=f"multi-agent firecracker preflight failed: {why}",
+            )
 
     try:
         task.execution_mode = "multi"
