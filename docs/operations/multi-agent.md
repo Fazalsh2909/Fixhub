@@ -44,6 +44,9 @@ MULTI_AGENT_MAX_ASSIGNMENTS=6   # assignments per task (hard cap)
 MULTI_AGENT_MAX_REVISIONS=2     # reviewer/verification repair rounds
 MULTI_AGENT_PARALLELISM=2       # concurrent agents
 MULTI_AGENT_PARALLEL_WRITES=0   # 1 allows concurrent *modifying* agents
+MULTI_AGENT_REASSIGN=1          # 0 = escalate when the owning specialist is missing
+MULTI_AGENT_FIRECRACKER=0       # 1 = allow multi-agent on the firecracker backend
+FC_AGENT_VM_ID_BASE=100000000   # first VM id reserved for per-agent microVMs
 AGENT_MAX_MODEL_CALLS=60
 AGENT_MAX_TOOL_CALLS=90
 AGENT_MAX_RUNTIME_S=900
@@ -70,6 +73,38 @@ VERIFICATION_DIFF_MAX_BYTES=400000
 Commands must match the verification allowlist (`pytest`, `npm`, `npx`, `ruff`,
 `mypy`, `tsc`, `go`, `cargo`, `make`, `tox`, ...). Anything else is refused with
 `ERROR` and does not run.
+
+### Sandbox compatibility
+
+| `SANDBOX_BACKEND` | `EXECUTION_MODE` | Status |
+| --- | --- | --- |
+| `host` | `single` | supported (unchanged default) |
+| `host` | `multi` | supported |
+| `firecracker` | `single` | supported (unchanged) |
+| `firecracker` | `multi` | **implemented, not verified on real hardware, gated off** |
+
+`SANDBOX_BACKEND=firecracker` + `EXECUTION_MODE=multi` is refused as `BLOCKED`
+by default, with the reason naming `MULTI_AGENT_FIRECRACKER`. Setting
+`MULTI_AGENT_FIRECRACKER=1` does not force anything through: the run must also
+pass `sandbox.firecracker.agent_vm_preflight()` (Linux, `/dev/kvm`, boot
+artifacts present, `fixhub-netd` delegation or root), otherwise it is refused
+with the specific missing piece. Multi-agent never downgrades to the host
+sandbox to get past a Firecracker problem.
+
+Enable it only on a host that has passed the real-VM suite:
+
+```bash
+FIXHUB_FIRECRACKER_TEST=1 pytest tests/test_sandbox_firecracker.py -q
+cd backend && MULTI_AGENT_FIRECRACKER=1 pytest tests/test_multi_agent_firecracker.py -q
+```
+
+The mechanism is documented in `docs/architecture/multi-agent-system.md`
+(sections 14 and 18): each agent workspace maps to its own reserved VM id, the
+three VM kinds use separate vsock CID bands, the owner record carries the parent
+task id so the reaper honours the task's lease, and a modifying agent's guest
+tree is reconciled onto the host copy before the patch is extracted. The
+unverified items are listed there; do not treat this path as production-ready
+until they are checked on real hardware.
 
 ## 3. Database
 
@@ -156,13 +191,20 @@ Where to look, in order:
 | What did the reviewers say? | `GET /api/tasks/{id}/agents/reviews` |
 | Did Gate 2 pass? | `GET /api/tasks/{id}/agents/verification` (+ report artifact) |
 | Timeline for a human | `GET /api/tasks/{id}/agents/events` |
+| Why did a revision go to that agent? | the `AGENT_REVISION_ROUTED` event: `owner`, `actor`, `mode`, `signals`, `scores`, `feedback` |
 
 Common terminal states:
 
 - `NEEDS_HUMAN` + task `NEEDS_REVIEW`: review blocked, verification failed, or
   an assignment could not run. Nothing was pushed. Read
   `orchestration_runs.error`; it names the failing check or assignment.
-- `BLOCKED` + task `BLOCKED`: configuration refusal, notably Firecracker.
+- `BLOCKED` + task `BLOCKED`: configuration refusal, notably Firecracker
+  (multi-agent on Firecracker is gated off; see "Sandbox compatibility").
+- `NEEDS_HUMAN` with `revision_required_specialist_unavailable` in
+  `orchestration_runs.error`: a finding was owned by a specialist that is not in
+  the plan and bounded reassignment is disabled (`MULTI_AGENT_REASSIGN=0`) or
+  the assignment cap is reached. The message names the specialist; re-plan the
+  task rather than expecting an unrelated agent to have fixed it.
 - `FAILED`: an agent or the orchestrator crashed outside the recoverable paths.
 
 Housekeeping:
@@ -195,3 +237,31 @@ python tests/benchmark/compare_modes.py     # single vs multi on identical fixtu
 writes `tests/benchmark/results/multi-agent-comparison.md`. It measures
 architecture overhead on the same fixes, not model quality: use `runner.py`
 with a real provider for reliability numbers.
+
+## 8. Running the multi-agent tests
+
+```bash
+cd backend
+
+# Routing and reassignment (no database, no model)
+./.venv/Scripts/python.exe -m pytest tests/test_agent_routing.py -q
+
+# Orchestration end to end (stubbed model, real orchestrator/gates/publication)
+./.venv/Scripts/python.exe -m pytest tests/test_orchestration_flow.py -q
+
+# Patch extraction and integration
+./.venv/Scripts/python.exe -m pytest tests/test_workspaces_patches.py -q
+
+# Per-agent Firecracker identity, lease resolution and guest sync
+./.venv/Scripts/python.exe -m pytest tests/test_multi_agent_firecracker.py -q
+
+# Real microVMs: Linux + KVM + jailer + images only (skips elsewhere)
+FIXHUB_FIRECRACKER_TEST=1 ./.venv/Scripts/python.exe -m pytest tests/test_sandbox_firecracker.py -q
+
+# Whole portable suite (PostgreSQL/Redis tests error without Docker services)
+./.venv/Scripts/python.exe -m pytest tests/ -q --ignore=tests/test_sandbox_firecracker.py
+```
+
+The PostgreSQL/Redis module (`tests/test_phase4_pg.py`) reports errors when
+those services are absent; that is environment gating, not a regression, and
+must be reported as such rather than counted as passing.

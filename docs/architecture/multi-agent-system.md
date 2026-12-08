@@ -291,7 +291,51 @@ review to `APPROVE / REQUEST_REVISION / REJECT / REASSIGN / ESCALATE` and:
 - demotes a revision decision to `ESCALATE` once `MULTI_AGENT_MAX_REVISIONS` is
   spent;
 - consolidates the findings into one feedback message per round (no
-  one-call-per-nitpick loop) and re-opens only the responsible assignment.
+  one-call-per-nitpick loop) and routes it to the specialist that owns it.
+
+### 13.1 Revision routing and reassignment
+
+`agents/routing.py` decides who owns a finding. It scores the **whole** finding
+against the registry's capabilities — category, title, description/message,
+evidence, affected paths, suggested remediation, and (for a failed check) the
+check name plus its output — with fixed weights:
+
+| Signal | Weight |
+| --- | --- |
+| test path (`tests/`, `test_*.py`, `*.test.ts`, `conftest.py`) | 6 → `test_engineer` |
+| pipeline path (`.github/`, `Dockerfile`, `docker-compose*`, `tox.ini`, ...) | 6 → `cicd_fixer` |
+| security-ish path (`auth*`, `security*`, `sandbox*`, `middleware`) | 2 → `security_reviewer` |
+| explicit category (`tests`, `pipeline`, `security`, `correctness`, ...) | 4 |
+| title / description / evidence / suggestion keyword match | 3 / 2 / 2 / 1 |
+
+A keyword term counts once per field, so stuffing a word cannot hijack routing.
+Scores are deterministic; a tie is broken by a fixed priority order
+(`security_reviewer`, `cicd_fixer`, `test_engineer`, `issue_fixer`). A finding
+with no signal at all falls back to `issue_fixer` **with a recorded reason**
+("no routing signal"), not silently.
+
+A decision has two roles:
+
+- **owner** — the specialist accountable for the class of finding. A security
+  finding's owner is `security_reviewer`.
+- **actor** — the *modifying* specialist that must act. A reviewer cannot edit
+  code, so a security finding's actor is `issue_fixer`, and the security
+  reviewer's attestation is added to the next review round
+  (`requires_attestation`).
+
+Routing drives three outcomes, all recorded as an `AGENT_REVISION_ROUTED`
+event with the owner, actor, mode, signals and scores:
+
+| Situation | Behaviour |
+| --- | --- |
+| actor already assigned | that assignment is re-opened (`assigned`) |
+| actor not in the plan, `MULTI_AGENT_REASSIGN=1`, under the assignment cap | one bounded reassignment is created with the policy scope and acceptance criteria (`reassigned`) |
+| actor not in the plan, reassignment disabled or capped out | `NEEDS_HUMAN` with `revision_required_specialist_unavailable: ... replanning is required` |
+
+There is no "last modifying assignment" fallback: re-opening an unrelated
+specialist would attribute a fix to an agent that does not own the problem.
+Reassignment is bounded by the same revision budget and the
+`MULTI_AGENT_MAX_ASSIGNMENTS` cap, so it cannot loop.
 
 **Gate 2 — deterministic verification.** `verification.runner` runs, over the
 integrated canonical workspace:
@@ -340,6 +384,19 @@ both modes call, so the green-upstream guard, the `AUTO_PUBLISH=0` human gate an
   agents at once. Each worker thread opens its own session.
 - `dedupe_key` makes assignment creation idempotent, so a replayed webhook, a
   retried queue job or a second scheduler tick collapse onto the existing rows.
+- **Under `SANDBOX_BACKEND=firecracker` every workspace gets its own microVM.**
+  `sandbox/firecracker.vm_id_fields()` maps `task-<id>` → `<id>`,
+  `task-<id>/run-<r>` → a reserved agent id, and `task-<id>/snapshot` → a
+  reserved snapshot id, so the jail dir, netns/TAP, overlay, cgroup, vsock CID
+  and owner file are still derived from one integer (the code paths that matter
+  for isolation are unchanged) while no two agents share a prison. The CID space
+  is split into task/agent/snapshot bands so the three kinds can never collide.
+  The owner record carries `parent_task_id`, so the orphan reaper resolves an
+  agent VM's lease through the task that owns it. A modifying agent's guest tree
+  is reconciled onto its host copy before the patch is extracted, and the VM is
+  destroyed with the copy. This path is **not yet verified on real KVM
+  hardware** and is gated off by default (`MULTI_AGENT_FIRECRACKER=0`); see
+  section 18.
 
 ## 15. API
 
@@ -401,7 +458,8 @@ Residual risks are listed in section 18.
 
 ## 17. Testing
 
-New multi-agent tests: **102 test functions in 10 files**, all passing.
+New multi-agent tests: **130 test functions in 12 files** (140 collected cases with
+parametrisation), all passing.
 
 | File | Tests | Covers |
 | --- | --- | --- |
@@ -409,34 +467,57 @@ New multi-agent tests: **102 test functions in 10 files**, all passing.
 | `tests/test_agent_registry.py` | 14 | roster, prompts, tool sets, budget clamping, tool policy |
 | `tests/test_orchestration_state.py` | 8 | declared edges, CAS losers, idempotency, task mapping |
 | `tests/test_orchestration_planner.py` | 11 | classification (docs/app/CI/security), routing, deps, skipped reasons |
-| `tests/test_workspaces_patches.py` | 9 | copy isolation, patch extraction vs live tree, scope rejection, idempotent/conflicting integration |
+| `tests/test_workspaces_patches.py` | 11 | copy isolation, patch extraction vs live tree, baseline without any git identity (the CI failure), scope rejection, idempotent/conflicting integration |
 | `tests/test_verification_checks.py` | 19 | every Gate 2 check, replay allowlist, skip-is-not-pass |
-| `tests/test_orchestration_flow.py` | 7 | end-to-end multi-agent run, verification-failure repair, escalation, Firecracker refusal, scope escape, single-mode parity |
+| `tests/test_orchestration_flow.py` | 12 | end-to-end multi-agent run, verification-failure repair, reassignment to the owning specialist, escalation when reassignment is disabled, security attestation, persistent-block escalation, Firecracker refusal and preflight, scope escape, single-mode parity |
 | `tests/test_agent_api.py` | 5 | owner scoping, 404 isolation, cancel/retry/escalate |
 | `tests/test_multi_agent_reliability.py` | 10 | dedupe, resume, cancellation, stale worker, budget, plan reuse |
 | `tests/test_migrations_multi_agent.py` | 2 | 0012 upgrade/downgrade round-trip |
+| `tests/test_agent_routing.py` | 12 | owner/actor split, CI and test routing, security attestation, misleading and missing categories, determinism, tie-break, registered-and-modifying invariant, classifier delegation |
+| `tests/test_multi_agent_firecracker.py` | 9 | per-workspace VM identity, CID bands, lease resolution through the parent task, cleanup of agent/snapshot VMs, preflight refusal, guest sync before patch extraction, failed sync never yielding an empty patch |
 
 Full backend suite (SQLite, no Docker, no network):
 
 ```
-763 passed, 28 skipped, 13 errors in 385s
+803 passed, 28 skipped, 13 errors in 421s
 ```
 
-- The 13 errors are `tests/test_phase4_pg.py`, which requires a live PostgreSQL
-  and Redis; neither is available in this environment and the project's existing
-  policy is that those tests are environment-gated. They are unrelated to this
-  change.
+- **0 failures.** The 13 errors are `tests/test_phase4_pg.py`, which requires a
+  live PostgreSQL and Redis; neither is available in this environment and the
+  project's existing policy is that those tests are environment-gated
+  (`PostgreSQL test dependency unavailable: docker info failed`). They are
+  unrelated to this change and must be reported as not run, not as passing.
 - The 28 skips are the suite's existing environment-gated tests (Node, live
-  GitHub, etc.), unchanged in count.
-- Frontend tests were not run: this change adds no frontend code.
+  GitHub, the real-microVM suite), unchanged in count.
+- Frontend: `npm test` → **113 passed (9 files)**; `npm run build`
+  (`tsc --noEmit && vite build`) → **clean**. No frontend code changed in this
+  release, so those runs are regression checks on the merged tree.
+- The real-VM suite (`tests/test_sandbox_firecracker.py`) skips without
+  `FIXHUB_FIRECRACKER_TEST=1`; it did not run here (no KVM host), so no
+  Firecracker behaviour is claimed as verified.
 
 ## 18. Known limitations
 
-1. **Firecracker.** Multi-agent refuses to run under `SANDBOX_BACKEND=firecracker`
-   and reports `BLOCKED`. The microVM is provisioned per task from the canonical
-   workspace and cannot host isolated per-agent copies; silently downgrading to
-   the host backend would weaken isolation, so it is refused instead. A
-   guest-per-assignment design is the follow-up.
+1. **Firecracker is implemented but unverified, and gated off.** The mechanism
+   exists (per-workspace VM identity, CID bands, lease resolution through the
+   parent task, guest→host sync before patch extraction, per-run VM teardown),
+   but it has never run on a real KVM host from this repository, because the
+   development environment has no `/dev/kvm`, no jailer, no guest images and no
+   `fixhub-netd`. With the default `MULTI_AGENT_FIRECRACKER=0` a multi-agent run
+   under `SANDBOX_BACKEND=firecracker` is refused as `BLOCKED` with that reason;
+   with the flag on it must still pass `agent_vm_preflight()` (Linux, `/dev/kvm`,
+   boot artifacts, netd delegation or root) or it is refused with the specific
+   missing piece. Remaining unverified assumptions, in order of risk:
+   (a) the root-owned `fixhub-netd` daemon accepts the reserved agent/snapshot
+   ids and derives per-id netns/TAP names for them;
+   (b) per-VM resource cost (vcpu/mem per jail) is acceptable at
+   `MULTI_AGENT_PARALLELISM`; modifying agents are serial by default, so the
+   realistic ceiling is one agent VM plus the canonical VM;
+   (c) guest→host reconcile cost per agent run on a large repository.
+   Until the real-VM suite (`FIXHUB_FIRECRACKER_TEST=1`) passes with multi-agent
+   enabled, **do not describe or deploy this as Firecracker-ready**; production
+   stays on the host backend for multi-agent, or on single-agent under
+   Firecracker.
 2. **No frontend dashboard yet.** The API returns everything the dashboard
    needs (plan, assignments, runs, reviews, verification, events, totals), but
    the task-detail UI has not been extended in this release. Cost is not shown
