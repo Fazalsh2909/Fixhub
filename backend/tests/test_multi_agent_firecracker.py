@@ -10,6 +10,7 @@ cgroup and vsock behaviour and is skipped without FIXHUB_FIRECRACKER_TEST=1.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -131,12 +132,19 @@ def test_task_cleanup_destroys_snapshot_and_agent_vms(monkeypatch):
     assert set(destroyed) == {fc.snapshot_slot_base() + 77, fc.agent_slot_base() + 1}
 
 
-def test_preflight_refuses_a_host_without_kvm():
+def test_preflight_refuses_a_host_without_kvm(monkeypatch):
+    # Simulate the missing device: the real CI host may have /dev/kvm, and on
+    # such a host the artifact check would answer first with a different reason.
+    real_exists = os.path.exists
+    monkeypatch.setattr(
+        os.path, "exists", lambda p: False if p == "/dev/kvm" else real_exists(p)
+    )
+
     ready, why = fc.agent_vm_preflight()
 
     assert ready is False
     assert why, "a refusal must explain itself"
-    assert ("KVM" in why) or ("preflight" in why) or ("kvm" in why)
+    assert ("KVM" in why) or ("/dev/kvm" in why), why
 
 
 def test_modifying_agent_syncs_the_guest_tree_before_extracting_the_patch(
