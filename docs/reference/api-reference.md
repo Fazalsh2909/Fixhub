@@ -348,13 +348,21 @@ showing an admin-only 403 as an outage:
 ```json
 {"ok": true, "workers": 1, "workers_ready": 1, "workers_registered": 1,
  "workers_stale": 0, "worker_heartbeat": true,
+ "workers_busy": 0, "workers_other_queue": 0,
+ "queue_key": "rq:queue:fixhub", "cutoff_at": "2026-12-09T10:00:00+00:00",
  "count": 0, "db_queued": 0, "db_queued_stale": 0}
 ```
 
 `workers_ready` is the number of worker processes publishing a fresh readiness
-heartbeat (`WORKER_HEARTBEAT_TTL_S`, default 60s). A worker that is still in the
-RQ registry but stopped beating reads as not ready. `null` means the count could
-not be read — it must never be shown as `0`.
+heartbeat (`WORKER_HEARTBEAT_TTL_S`, default 60s) **for this queue**. The
+heartbeat carries the queue name and the process state (`starting` | `idle` |
+`busy`), so a live process that listens on another queue counts only in
+`workers_other_queue`, and a process that has not entered the RQ job loop yet
+counts as `starting`, not ready. A worker that is still in the RQ registry but
+stopped beating reads as not ready. `null` means the count could not be read —
+it must never be shown as `0`.
+
+`cutoff_at` is the persisted clean-start cutoff (empty when unset).
 
 `ok: false` with an error string when Redis is unreachable.
 
@@ -371,18 +379,28 @@ webhook delivery that created it, and its recent queue events.
           "queue_wait_s": 940, "queue_attempts": 0, "queue_stuck": false},
  "job": {"job_id": "fixhub-task-82", "found": true, "status": "queued",
          "live": true, "expired": false, "queue_position": 1},
- "queue": {"ok": true, "workers_ready": 0, "count": 1},
+ "queue": {"ok": true, "workers_ready": 0, "count": 1,
+           "queue_key": "rq:queue:fixhub"},
+ "worker": {"queue": "fixhub", "registered": 0, "ready": 0,
+            "idle": 0, "busy": 0, "starting": 0, "other_queue": 1,
+            "details": [{"id": "host:41", "queue": "default", "state": "idle"}]},
+ "cutoff": {"cutoff_at": "", "excluded": false},
  "webhook": [{"delivery_id": "…", "enqueued": 1, "queue_error": ""}],
- "verdict": "stuck: the job is queued but no worker is reporting ready"}
+ "verdict": "stuck: a worker process is alive but listens on another queue; check QUEUE_NAME and REDIS_URL on both tiers (the API uses fixhub)"}
 ```
 
 IDs, states, timestamps and recorded reasons only: no tokens, secrets, prompts,
 reasoning or file contents. `404` for a task the caller does not own.
 
+`cutoff.excluded: true` means the task was created before the clean-start cutoff
+and will not run automatically. See
+[clean-start cutoff](../operations/clean-start-cutoff.md).
+
 For a hosted instance the same data is available without the API:
 
 ```bash
-docker compose exec api python -m app.tasks.diagnose 82   # read-only
+python -m app.tasks.diagnose 82       # one task, read-only
+python -m app.tasks.diagnose --queue  # backlog, workers, stale jobs, cutoff
 ```
 
 ## IDE (task-workspace scoped)

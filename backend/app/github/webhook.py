@@ -506,6 +506,18 @@ def _start_task(db: Session, task_id: int) -> dict:
                 if task is not None:
                     task.error = ""
                 _event(db, task_id, "QUEUE_WAITING", {"reason": err[:300]})
+            elif out.get("excluded"):
+                # The clean-start cutoff refused automatic dispatch. The task
+                # exists and stays visible; this is a policy decision, not a
+                # dispatch failure, so it is not reported as one.
+                if task is not None:
+                    task.error = ""
+                _event(
+                    db,
+                    task_id,
+                    "QUEUE_SKIPPED_CUTOFF",
+                    {"reason": err[:300]},
+                )
             else:
                 if task is not None:
                     task.error = f"not started: {err}"[:1000]

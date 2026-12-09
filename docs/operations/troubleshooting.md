@@ -72,14 +72,31 @@ If you run uvicorn on `8000` and the Vite proxy targets `8001`, everything 502s.
 
 ### A task stays `QUEUED` forever
 
-`queue_job_id` empty or a job that never ran.
+Do not guess. Read the recorded facts:
 
 ```bash
-rq info --url "$REDIS_URL"          # is there a worker?
-redis-cli -u "$REDIS_URL" llen rq:queue:fixhub
+cd backend
+python -m app.tasks.diagnose 82      # this task
+python -m app.tasks.diagnose --queue # the queue and its workers
 ```
 
-Fix: start a worker. `reconciler.requeue_orphaned` re-enqueues `QUEUED` tasks with no job id, so a restart of the worker plus one reconciler tick recovers them.
+| `verdict` | Cause | Fix |
+| --- | --- | --- |
+| `excluded: created before the clean-start cutoff` | Policy, not a fault | Nothing; or Run it on demand |
+| `...listens on another queue; check QUEUE_NAME and REDIS_URL` | The worker consumes a different queue or Redis DB | Set `QUEUE_NAME` and `REDIS_URL` the same on API and worker, restart the worker |
+| `...no worker is registered for queue fixhub` | No worker is attached | Start `fixhub-worker` |
+| `...a worker started but has not entered the job loop` | Bootstrap failed after registration | `journalctl -u fixhub-worker -n 200` |
+| `...the ready worker is executing another job` | Capacity: one worker, one job | Wait, or scale `worker` |
+| `...no worker is reporting ready` | Heartbeat stopped (crash, SIGKILL) | Restart the worker; readiness returns on the next beat |
+| `recoverable: no live job exists` | Lost job | The reconciler re-enqueues within 60s |
+| `stuck: Redis is unreachable` | Redis down | Restore Redis |
+
+A worker that exists is not a worker that consumes. The unit must run
+`python -m app.tasks.worker` as its only `ExecStart`. A command chain such as
+`rq scheduler; python -m app.tasks.worker` never starts the worker.
+
+`reconciler.requeue_orphaned` re-enqueues `QUEUED` tasks with no live job, with
+bounded backoff, so a worker start plus one tick recovers lost jobs.
 
 ### `429` on Run / `QUEUE_WAITING` event
 

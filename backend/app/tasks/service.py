@@ -1094,6 +1094,15 @@ def claim_task(
     row = db.query(Task).filter(Task.id == task_id).first()
     if row is None:
         return None
+    # Clean-start cutoff: a task created before the cutoff whose queue clock also
+    # predates it is preserved but never claimed automatically. A user-initiated
+    # run or a lease re-queue resets `queued_at`, so an explicit request still
+    # runs (and a run that already started is never cut in the middle).
+    from app.tasks import cutoff as _cutoff
+
+    if _cutoff.excludes(row):
+        db.rollback()
+        return None
     # Serialize capacity reservation across workers/API instances. The lock is
     # transaction-scoped; the claim commit (or rollback) releases it.
     try:
@@ -1910,6 +1919,21 @@ def run_task_inline(
     """
     db = SessionLocal()
     try:
+        row = db.query(Task).filter(Task.id == task_id).first()
+        if row is None:
+            return {"status": "FAILED", "error": "task not found"}
+        from app.tasks import cutoff as _cutoff
+
+        if _cutoff.excludes(row):
+            # A worker dequeued an old queue entry. Do not execute it, do not
+            # change its status and do not delete it: record the skip once and
+            # return, so the old backlog drains in milliseconds and the new
+            # tasks behind it start immediately.
+            _cutoff.record_skip(db, row)
+            return {
+                "status": str(row.status or "QUEUED"),
+                "skipped": "before_cutoff",
+            }
         claimed = claim_task(
             db, task_id, worker_id=worker_id or "sync", job_id=job_id, repair=repair
         )

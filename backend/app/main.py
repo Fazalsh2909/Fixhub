@@ -1359,8 +1359,11 @@ def rerun_task(
             from app.db.database import utcnow as _utcnow
             from app.tasks import lifecycle as _lifecycle
 
-            if row.queued_at is None:
-                _lifecycle.mark_entered_queue(row, at=_utcnow())
+            # A browser run is an explicit, post-cutoff dispatch request: it
+            # restarts the queue clock, which is also what lets a task created
+            # before the clean-start cutoff run on demand while automatic
+            # dispatch keeps ignoring it.
+            _lifecycle.mark_entered_queue(row, at=_utcnow())
             _lifecycle.reset_attempts(row, at=_utcnow())
         db.commit()
     if sync:
@@ -1428,7 +1431,12 @@ def queue_status(user: User = Depends(get_current_user)) -> dict:
         "workers_ready": health.get("workers_ready"),
         "workers_registered": health.get("workers_registered"),
         "workers_stale": health.get("workers_stale"),
+        "workers_busy": health.get("workers_busy"),
+        "workers_other_queue": health.get("workers_other_queue"),
         "worker_heartbeat": health.get("worker_heartbeat"),
+        "queue_key": health.get("queue_key"),
+        # Clean-start cutoff: persisted in the database, not in a process.
+        "cutoff_at": health.get("cutoff_at"),
     }
 
 
@@ -1466,9 +1474,13 @@ def admin_diagnostics(
         queue.update(
             {
                 "workers": health.get("workers"),
+                "workers_ready": health.get("workers_ready"),
+                "workers_busy": health.get("workers_busy"),
+                "workers_other_queue": health.get("workers_other_queue"),
                 "depth": health.get("count"),
                 "db_queued": health.get("db_queued"),
                 "db_queued_stale": health.get("db_queued_stale"),
+                "cutoff_at": health.get("cutoff_at"),
             }
         )
     else:

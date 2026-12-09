@@ -16,6 +16,7 @@ case, and both the dedupe path and the reconciler act on it.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import time
@@ -26,9 +27,40 @@ from app.config import settings
 #: RQ job states that still own an execution slot.
 _PENDING_JOB_STATES = frozenset({"queued", "started", "deferred", "scheduled"})
 
-#: One short-lived key per live worker process. The value is the epoch second
-#: of its last beat; the TTL removes the key when the process dies.
+#: One short-lived key per live worker process. The value is JSON describing
+#: the queue it consumes and what it is doing; the TTL removes the key when the
+#: process dies.
 HEARTBEAT_PREFIX = "fixhub:worker:ready:"
+
+
+def queue_key(name: str | None = None) -> str:
+    """Redis key of the queue FixHub uses. Same value on the API and worker."""
+    try:
+        from rq import Queue as _Queue
+
+        prefix = str(getattr(_Queue, "redis_queue_namespace_prefix", "rq:queue:"))
+    except Exception:
+        prefix = "rq:queue:"
+    return f"{prefix}{name or settings.QUEUE_NAME}"
+
+
+def redis_target() -> str:
+    """Redis host/port/db with any credentials removed."""
+    return str(settings.REDIS_URL).split("@")[-1]
+
+
+def queue_target() -> dict:
+    """The identity a producer and a consumer must agree on."""
+    return {
+        "queue": settings.QUEUE_NAME,
+        "queue_key": queue_key(),
+        "redis": redis_target(),
+    }
+
+
+def db_queued_count() -> int:
+    """How many tasks are waiting in QUEUED right now."""
+    return int(_db_queued_counts()[0])
 
 
 def worker_identity() -> str:
@@ -297,6 +329,24 @@ def _enqueue_deduped(q, fn, task_id: int, job_id: str, **kwargs) -> dict[str, An
         return {"enqueued": False, "error": str(exc)[:300]}
 
 
+def _cutoff_excluded(task) -> bool:
+    """True when the clean-start cutoff forbids automatic dispatch."""
+    try:
+        from app.tasks import cutoff as _cutoff
+
+        return _cutoff.excludes(task)
+    except Exception:
+        return False
+
+
+def _excluded_result() -> dict[str, Any]:
+    return {
+        "enqueued": False,
+        "excluded": True,
+        "error": "task is before the clean-start cutoff",
+    }
+
+
 def enqueue_repair(task_id: int) -> dict[str, Any]:
     """Enqueue one CI repair round. Returns {enqueued, job_id?, error?}. Never raises."""
     q = get_queue()
@@ -309,6 +359,8 @@ def enqueue_repair(task_id: int) -> dict[str, Any]:
     try:
         task = db.query(_Task).filter(_Task.id == task_id).first()
         attempt = task.ci_attempt_count if task else 0
+        if _cutoff_excluded(task):
+            return _excluded_result()
     finally:
         db.close()
     return _enqueue_deduped(
@@ -425,6 +477,8 @@ def enqueue_task(
         task = db.query(_Task).filter(_Task.id == task_id).first()
         if task is None:
             return {"enqueued": False, "error": "task not found"}
+        if _cutoff_excluded(task):
+            return _excluded_result()
         blocked = _concurrency_blocked(db, task)
         if blocked:
             return {"enqueued": False, "error": blocked, "limited": True}
@@ -454,14 +508,30 @@ def worker_ready_key(identity: str) -> str:
     return f"{HEARTBEAT_PREFIX}{identity}"
 
 
-def record_worker_heartbeat(identity: str) -> bool:
-    """Publish this worker's readiness. The TTL deletes it if it dies."""
+def record_worker_heartbeat(identity: str, **facts) -> bool:
+    """Publish this worker's real state and queue. The TTL removes it on death.
+
+    A bare timestamp cannot tell "listening on fixhub" from "listening on
+    default" or "crashed during bootstrap", so the payload names the queue and
+    the state (`starting` | `idle` | `busy`). Old plain-timestamp values are
+    still accepted as legacy (that code always used QUEUE_NAME).
+    """
     conn = _redis_connection()
     if conn is None:
         return False
+    payload = {
+        "queue": str(facts.get("queue") or settings.QUEUE_NAME),
+        "state": str(facts.get("state") or "idle"),
+        "current_job": str(facts.get("current_job") or "")[:200],
+        "busy_s": int(facts.get("busy_s") or 0),
+        "last_poll_s": facts.get("last_poll_s"),
+        "jobs_done": int(facts.get("jobs_done") or 0),
+        "uptime_s": int(facts.get("uptime_s") or 0),
+        "at": int(time.time()),
+    }
     try:
         ttl = max(15, int(getattr(settings, "WORKER_HEARTBEAT_TTL_S", 60) or 60))
-        conn.set(worker_ready_key(identity), str(int(time.time())), ex=ttl)
+        conn.set(worker_ready_key(identity), json.dumps(payload), ex=ttl)
         return True
     except Exception:
         return False
@@ -477,21 +547,87 @@ def clear_worker_heartbeat(identity: str) -> None:
         pass
 
 
-def worker_readiness() -> dict[str, Any]:
-    """How many worker processes are really alive and consuming jobs.
+def _worker_facts(raw) -> dict:
+    """Decode one heartbeat value. Unknown/legacy values are not guesses."""
+    base = {
+        "queue": "",
+        "state": "legacy",
+        "current_job": "",
+        "busy_s": 0,
+        "last_poll_s": None,
+        "jobs_done": 0,
+        "uptime_s": 0,
+    }
+    if not raw:
+        return base
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        data = json.loads(raw)
+    except Exception:
+        return base
+    if not isinstance(data, dict):
+        return base
+    for key in base:
+        if key in data:
+            base[key] = data[key]
+    base["state"] = str(base["state"] or "legacy")
+    base["queue"] = str(base["queue"] or "")
+    return base
 
-    `ready` is measured from heartbeats only: a registered-but-dead RQ worker
-    (SIGKILL, container replaced) must not read as available. `known` is False
-    when Redis cannot be read, so callers show "unknown" instead of "none".
+
+def _worker_ready(facts: dict, queue_name: str) -> bool:
+    """A worker counts only when it is consuming THIS queue.
+
+    `busy` is ready (it is executing a job from the queue), `busy_s` tells a
+    hung job apart. `starting` means the process has not entered the dequeue
+    loop yet, so it is not ready.
+    """
+    if str(facts.get("state")) not in {"idle", "busy", "legacy"}:
+        return False
+    claimed_queue = str(facts.get("queue") or "")
+    return not claimed_queue or claimed_queue == queue_name
+
+
+def worker_readiness(queue_name: str | None = None) -> dict[str, Any]:
+    """Which worker processes are really alive AND consuming this queue.
+
+    Measured from heartbeats only: a registered-but-dead RQ worker (SIGKILL,
+    container replaced) must not read as available, and neither must a live
+    process that listens on a different queue. `known` is False when Redis
+    cannot be read, so callers show "unknown" instead of "none".
     """
     conn = _redis_connection()
     if conn is None:
         return {"known": False, "ready": None, "error": "redis unavailable"}
     try:
-        count = 0
-        for _key in conn.scan_iter(match=f"{HEARTBEAT_PREFIX}*", count=100):
-            count += 1
-        return {"known": True, "ready": count}
+        target = queue_name if queue_name is not None else settings.QUEUE_NAME
+        details: list[dict] = []
+        for key in conn.scan_iter(match=f"{HEARTBEAT_PREFIX}*", count=100):
+            identity = str(key).split(HEARTBEAT_PREFIX, 1)[-1]
+            try:
+                raw = conn.get(key)
+            except Exception:
+                raw = None
+            facts = _worker_facts(raw)
+            facts["id"] = identity
+            facts["ready"] = _worker_ready(facts, target)
+            details.append(facts)
+        # Per-state counts describe THIS queue: a worker listening elsewhere
+        # is reported only as `other_queue`, never as idle capacity here.
+        mine = [
+            d for d in details if not d["queue"] or d["queue"] == target
+        ]
+        return {
+            "known": True,
+            "ready": sum(1 for d in details if d["ready"]),
+            "idle": sum(1 for d in mine if d["state"] == "idle"),
+            "busy": sum(1 for d in mine if d["state"] == "busy"),
+            "starting": sum(1 for d in mine if d["state"] == "starting"),
+            "other_queue": len(details) - len(mine),
+            "legacy": sum(1 for d in mine if d["state"] == "legacy"),
+            "worker_details": details[:20],
+        }
     except Exception as exc:
         return {"known": False, "ready": None, "error": str(exc)[:200]}
 
@@ -508,7 +644,14 @@ def queue_health() -> dict[str, Any]:
     """
     q = get_queue()
     if q is None:
-        return {"ok": False, "error": "redis unavailable", "queue": settings.QUEUE_NAME}
+        return {
+            "ok": False,
+            "error": "redis unavailable",
+            "queue": settings.QUEUE_NAME,
+            "queue_key": queue_key(),
+            "workers_ready": None,
+            "workers_registered": None,
+        }
     try:
         workers = -1
         try:
@@ -517,25 +660,37 @@ def queue_health() -> dict[str, Any]:
             workers = int(Worker.count(queue=q))
         except Exception:
             workers = -1
+        # Defaults to settings.QUEUE_NAME: readiness is about THIS queue.
         readiness = worker_readiness()
         ready = readiness.get("ready") if readiness.get("known") else None
         db_queued, stale = _db_queued_counts()
+        from app.tasks import cutoff as _cutoff
+
+        cut = _cutoff.get_cutoff()
         return {
             "ok": True,
             "queue": settings.QUEUE_NAME,
+            "queue_key": queue_key(),
             "count": len(q),
             "workers": workers,
             "workers_registered": workers if workers >= 0 else None,
             "workers_ready": ready,
+            "workers_idle": readiness.get("idle"),
+            "workers_busy": readiness.get("busy"),
+            "workers_starting": readiness.get("starting"),
+            "workers_other_queue": readiness.get("other_queue"),
+            "workers_legacy": readiness.get("legacy"),
             "workers_stale": (
                 max(0, workers - int(ready))
                 if ready is not None and workers >= 0
                 else None
             ),
             "worker_heartbeat": bool(readiness.get("known")),
+            "worker_details": readiness.get("worker_details") or [],
             "db_queued": db_queued,
             "db_queued_stale": stale,
-            "redis_url": settings.REDIS_URL.split("@")[-1],
+            "cutoff_at": cut.isoformat() if cut else "",
+            "redis_url": redis_target(),
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:300], "queue": settings.QUEUE_NAME}

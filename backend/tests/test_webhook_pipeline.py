@@ -546,7 +546,11 @@ def test_queue_status_is_safe_for_any_signed_in_user(db, monkeypatch):
         "workers_ready": None,
         "workers_registered": None,
         "workers_stale": None,
+        "workers_busy": None,
+        "workers_other_queue": None,
         "worker_heartbeat": None,
+        "queue_key": None,
+        "cutoff_at": None,
     }
     # No credentials may ever leak through the status endpoint.
     assert "secret" not in r.text

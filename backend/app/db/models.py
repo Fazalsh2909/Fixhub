@@ -176,6 +176,33 @@ class Task(Base):
     )
 
 
+class DispatchCutoff(Base):
+    """Clean-start cutoff: one persisted timestamp (never a code default).
+
+    Tasks created before this value whose queue clock also predates it stay in
+    the database and the UI but are never dispatched automatically. The row is
+    an audit record: who set it, when, why, and the value it replaced.
+    """
+
+    __tablename__ = "dispatch_cutoff"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cutoff_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    previous_cutoff_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    set_by: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
 class TaskEvent(Base):
     __tablename__ = "task_events"
 

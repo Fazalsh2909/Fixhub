@@ -92,10 +92,11 @@ def requeue_orphaned(*, grace_s: int = GRACE_S, limit: int = BATCH) -> dict:
     import json
     from datetime import timedelta
 
-    from sqlalchemy import func
+    from sqlalchemy import func, or_
 
     from app.db.database import SessionLocal, utcnow
     from app.db.models import Task, TaskEvent
+    from app.tasks import cutoff as _cutoff
     from app.tasks import lifecycle as _lifecycle
     from app.tasks import queue as _queue
 
@@ -116,20 +117,41 @@ def requeue_orphaned(*, grace_s: int = GRACE_S, limit: int = BATCH) -> dict:
         if not connected:
             return {"ok": True, "checked": 0, "requeued": 0, "skipped": 0}
         waiting_since = func.coalesce(Task.queued_at, Task.created_at)
-        rows = (
-            db.query(Task)
-            .filter(
-                Task.status == "QUEUED",
-                waiting_since < cutoff,
-                Task.repository.in_(sorted(connected)),
-                Task.cancel_requested == 0,
+        # Clean-start cutoff: a task created before the cutoff whose queue clock
+        # also predates it stays visible and untouched, and is never
+        # re-dispatched. A re-queue after the cutoff (manual run, lease
+        # recovery, repair round) resets `queued_at`, so it is not excluded.
+        policy_cut = _cutoff.get_cutoff()
+        excluded = 0
+        allowed = None
+        if policy_cut is not None:
+            allowed = or_(Task.created_at >= policy_cut, waiting_since >= policy_cut)
+            excluded = (
+                db.query(Task)
+                .filter(
+                    Task.status == "QUEUED",
+                    Task.repository.in_(sorted(connected)),
+                    ~allowed,
+                )
+                .count()
             )
-            .order_by(Task.id.asc())
-            .limit(max(int(limit), 1))
-            .all()
+        query = db.query(Task).filter(
+            Task.status == "QUEUED",
+            waiting_since < cutoff,
+            Task.repository.in_(sorted(connected)),
+            Task.cancel_requested == 0,
         )
+        if allowed is not None:
+            query = query.filter(allowed)
+        rows = query.order_by(Task.id.asc()).limit(max(int(limit), 1)).all()
         if not rows:
-            return {"ok": True, "checked": 0, "requeued": 0, "skipped": 0}
+            return {
+                "ok": True,
+                "checked": 0,
+                "requeued": 0,
+                "skipped": 0,
+                "excluded_by_cutoff": excluded,
+            }
         readiness = _queue.worker_readiness()
         ready = readiness.get("ready")
         no_worker = readiness.get("known") and ready == 0
@@ -238,6 +260,7 @@ def requeue_orphaned(*, grace_s: int = GRACE_S, limit: int = BATCH) -> dict:
             "failed": failed,
             "replaced_abandoned_jobs": replaced,
             "stuck_reported": stuck,
+            "excluded_by_cutoff": excluded,
             "workers_ready": ready,
             "task_ids": requeued,
         }

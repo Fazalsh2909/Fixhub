@@ -52,19 +52,26 @@ Both must stay importable by dotted path because RQ stores the path, not the fun
 
 ```python
 conn = Redis.from_url(settings.REDIS_URL); conn.ping()
+q = Queue(settings.QUEUE_NAME, connection=conn)
+verify_queue(conn, q)         # logs queue name, key and Redis target
 _migrate.upgrade_head()
 if settings.ENV.strip().lower() != "prod":
     Base.metadata.create_all(bind=engine); ensure_columns()
 fc.destroy_orphans()          # Firecracker hosts only, non-fatal
-worker = SimpleWorker([q]) if settings.ENV == "dev" else Worker([q])
-worker.work()
+_boot_recovery()              # synchronous: orphaned QUEUED rows are enqueued
+worker = Observed(SimpleWorker if settings.ENV == "dev" else Worker)([q])
+worker.work(with_scheduler=True)
 ```
 
 Choices worth knowing:
 
+- **One queue name, resolved once.** The API enqueues with `Queue(settings.QUEUE_NAME)` and the worker consumes with `worker.build_queue()`. Both use the same setting, and `queue.queue_target()` (name, key, Redis target) is what the diagnostic compares against.
 - **Alembic runs before the worker listens.** A worker never serves against an unmigrated schema.
 - **`SimpleWorker` in dev.** It runs jobs in-process, which makes the worker usable on Windows (no `fork`). Production uses the forking `Worker`.
+- **Recovery runs before the loop, not in a thread.** RQ forks a child per job; a thread that holds the logging or DB lock at that moment can deadlock the child. One synchronous pass at boot removes that hazard and enqueues orphaned work before the worker blocks on an empty queue.
+- **A non-requested stop exits 1.** RQ's loop logs an unhandled exception, breaks and returns normally. Exiting 0 there leaves the queue dead behind an active unit, so the process exits 1 and the supervisor restarts it (`Restart=always`).
 - **Orphan reaping lives here, not in the API.** Only the host that owns a jail directory can decide a microVM is dead. `destroy_orphans()` reconciles a durable owner file (host, worker, pid, heartbeat) with the DB lease and destroys only provably dead owners. A failure is logged and non-fatal, because a broken reaper must not stop the queue.
+- **The unit runs only `python -m app.tasks.worker`.** The RQ scheduler runs in-process (`with_scheduler=True`). See `infra/systemd/fixhub-worker.service`.
 
 ## Claim, lease and fencing
 
@@ -134,13 +141,38 @@ It is idempotent by construction: deterministic job ids prevent duplicates, and 
 | Field | Meaning |
 | --- | --- |
 | `ok` | Redis reachable |
-| `queue` | Queue name |
+| `queue`, `queue_key` | Queue name and its Redis key (`rq:queue:fixhub`) |
 | `count` | Jobs waiting in Redis |
-| `workers` | Registered workers |
+| `workers` | Workers registered in RQ for this queue |
+| `workers_ready` | Processes beating for **this** queue, idle or busy |
+| `workers_idle`, `workers_busy`, `workers_starting` | State from the heartbeat |
+| `workers_other_queue` | Live processes that listen to a different queue |
+| `worker_details` | Per-worker `{id, queue, state, current_job, busy_s, last_poll_s}` |
 | `db_queued` | `QUEUED` rows in the database |
-| `db_queued_stale` | `QUEUED` rows older than the stale threshold |
+| `db_queued_stale` | `QUEUED` rows whose current wait is past the grace window |
+| `cutoff_at` | Persisted clean-start cutoff |
 
 `db_queued` differing from `count` is the signal that the reconciler has work to do.
+
+Readiness means consumption, not existence. The heartbeat payload carries the
+queue name and the state, and the worker only becomes `idle` after a real
+dequeue. A process that is registered in RQ but never entered the loop stays
+`starting` and is not ready. Readiness is therefore a usable signal:
+
+| Signal | Meaning |
+| --- | --- |
+| `workers_registered: 0`, `workers_other_queue: 1` | The live process consumes another queue: check `QUEUE_NAME` and `REDIS_URL` |
+| `workers_starting: 1` | Registered but not polling: read its log for a bootstrap error |
+| `workers_busy: 1`, `workers_idle: 0` | The worker is executing a job; new tasks wait for it |
+| `workers_ready: 0`, `count > 0` | A backlog that nobody consumes |
+
+## Clean-start cutoff
+
+A persisted timestamp (`dispatch_cutoff`, Alembic `0015`) excludes old queued
+tasks from automatic dispatch while keeping every row and every RQ job. The
+worker skips a dequeued pre-cutoff job in milliseconds, so the old backlog
+drains and new tasks start. A manual Run resets `queued_at` and is therefore
+allowed. See [clean-start cutoff](../operations/clean-start-cutoff.md).
 
 ## Scaling
 
