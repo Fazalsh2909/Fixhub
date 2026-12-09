@@ -110,6 +110,20 @@ _SCHEMA_PATCHES = {
         ("error", "TEXT NOT NULL DEFAULT ''"),
         ("received_at", "TIMESTAMP"),
         ("processed_at", "TIMESTAMP"),
+        # 0013: per-delivery diagnostics (what the delivery was about and what
+        # the pipeline decided). Legacy rows stay empty.
+        ("event_action", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("repository", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("run_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+        ("commit_sha", "VARCHAR(128) NOT NULL DEFAULT ''"),
+        ("branch", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("conclusion", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("outcome", "VARCHAR(32) NOT NULL DEFAULT ''"),
+        ("reason", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("task_id", "INTEGER"),
+        ("deduplicated", "INTEGER NOT NULL DEFAULT 0"),
+        ("enqueued", "INTEGER NOT NULL DEFAULT 0"),
+        ("queue_error", "VARCHAR(512) NOT NULL DEFAULT ''"),
     ],
 }
 
@@ -161,6 +175,8 @@ def ensure_columns() -> None:
         "ON tasks (active_issue_key)",
         "CREATE INDEX IF NOT EXISTS ix_webhook_deliveries_state "
         "ON webhook_deliveries (state)",
+        "CREATE INDEX IF NOT EXISTS ix_webhook_deliveries_outcome "
+        "ON webhook_deliveries (outcome)",
     ):
         try:
             with engine.begin() as conn:

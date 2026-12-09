@@ -370,16 +370,94 @@ def _csv(value: str) -> list[str]:
 
 
 def _ignored(event: str, reason: str, **fields) -> dict:
-    """Structured no-op response (visible in GitHub's Recent Deliveries body)."""
+    """Policy no-op: accepted, but it breaks no rule of the trigger policy.
+
+    `outcome` makes the decision machine-readable; `ignored` is kept for the
+    existing contract (delivery bodies, docs and tests read it).
+    """
     log.info(
         "webhook ignored event=%s reason=%s %s",
         event,
         reason,
         " ".join(f"{k}={v!r}" for k, v in fields.items()),
     )
-    out = {"ok": True, "ignored": reason}
+    out = {"ok": True, "ignored": reason, "outcome": "ignored", "reason": reason}
     out.update({k: v for k, v in fields.items() if v not in (None, "")})
     return out
+
+
+def _rejected(event: str, reason: str, **fields) -> dict:
+    """Refusal: bad configuration or authorization. Never a success response.
+
+    Returned with a non-2xx status so GitHub shows the delivery as failed
+    instead of a green 200 that hides a repository the webhook may not use.
+    """
+    log.warning(
+        "webhook rejected event=%s reason=%s %s",
+        event,
+        reason,
+        " ".join(f"{k}={v!r}" for k, v in fields.items()),
+    )
+    out = {
+        "ok": False,
+        "ignored": reason,
+        "outcome": "rejected",
+        "reason": reason,
+        "error": reason,
+    }
+    out.update({k: v for k, v in fields.items() if v not in (None, "")})
+    return out
+
+
+def _task_result(task_id: int, queue: dict) -> dict:
+    """Response for a created task, including whether it actually started.
+
+    A created-but-unstarted task is NOT a success: `ok` is False and
+    `outcome` says `enqueue_failed`, so the delivery is not reported green.
+    A concurrency-capped task (`limited`) is backlog, not failure: the row is
+    QUEUE_WAITING and the reconciler starts it when capacity frees.
+    """
+    enqueued = bool(queue.get("enqueued"))
+    limited = bool(queue.get("limited"))
+    out: dict = {
+        "task_id": task_id,
+        "queued": enqueued,
+        "ok": enqueued or limited,
+        "outcome": "task_created" if (enqueued or limited) else "enqueue_failed",
+    }
+    if enqueued and queue.get("duplicate"):
+        out["queue_duplicate"] = True
+    if not enqueued:
+        err = str(queue.get("error") or "queue unavailable")[:300]
+        out["reason"] = ("queue_waiting: " if limited else "not started: ") + err
+        out["error"] = err
+    return out
+
+
+def _delivery_details(event: str, payload: dict) -> dict:
+    """Inbox metadata for one delivery. Never calls GitHub."""
+    action = str(payload.get("action") or "")[:64]
+    repository = str((payload.get("repository") or {}).get("full_name") or "")[:255]
+    run = payload.get("workflow_run")
+    if not isinstance(run, dict):
+        run = payload.get("check_run")
+    if not isinstance(run, dict):
+        run = {}
+    suite = run.get("check_suite") or {}
+    if event == "workflow_run":
+        run_id = str(run.get("id") or "")
+    else:
+        run_id = _run_id_from_url(str(run.get("html_url") or ""))
+    return {
+        "event_action": action,
+        "repository": repository,
+        "run_id": run_id[:128],
+        "commit_sha": str(run.get("head_sha") or "")[:128],
+        "branch": str(run.get("head_branch") or suite.get("head_branch") or "")[
+            :255
+        ],
+        "conclusion": str(run.get("conclusion") or "")[:64],
+    }
 
 
 def _start_task(db: Session, task_id: int) -> dict:
@@ -667,22 +745,34 @@ def _resolve_owner_id(
     from app.db.models import GitHubConnection
 
     inst = str(installation_id or "").strip()
-    if inst:
-        conn = (
-            db.query(GitHubConnection)
-            .filter(GitHubConnection.installation_id == inst)
-            .first()
-        )
-        if conn:
-            return conn.user_id
+    row = None
     if repo_name:
         row = (
             db.query(Repository)
             .filter(Repository.github_full_name == repo_name)
             .first()
         )
-        if row and row.owner_id is not None:
+        if row is not None and row.owner_id is not None:
             return row.owner_id
+    if not inst:
+        return None
+    base = db.query(GitHubConnection).filter(GitHubConnection.installation_id == inst)
+    # One installation can be shared by several FixHub accounts (two people in
+    # the same org), and the unique key is (user_id, installation_id). Picking
+    # an arbitrary row assigned the task to the wrong account, whose dashboard
+    # then never showed it. A verified GitHub identity is the only safe tie
+    # breaker; when it is absent or not unique the caller must refuse.
+    if row is not None and row.github_user_id is not None:
+        same_identity = base.filter(
+            GitHubConnection.github_user_id == row.github_user_id
+        ).all()
+        if len(same_identity) == 1:
+            return same_identity[0].user_id
+        if len(same_identity) > 1:
+            return None
+    candidates = base.all()
+    if len(candidates) == 1:
+        return candidates[0].user_id
     return None
 
 
@@ -695,20 +785,69 @@ async def github_webhook(
 ):
     from fastapi.responses import JSONResponse
 
+    # An unset secret rejects every delivery, exactly like a forged signature.
+    # Saying which one it is matters: this is the first stage where a real CI
+    # failure can disappear without any task and without any other symptom.
+    if not (settings.GITHUB_WEBHOOK_SECRET or "").strip():
+        log.error("webhook refused: GITHUB_WEBHOOK_SECRET is not configured")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "outcome": "misconfigured",
+                "reason": "webhook_secret_missing",
+                "error": (
+                    "GITHUB_WEBHOOK_SECRET is not configured; GitHub cannot "
+                    "deliver signed events to this instance"
+                ),
+            },
+        )
     body = await request.body()
     if not verify_signature(settings.GITHUB_WEBHOOK_SECRET, body, x_hub_signature_256):
-        return JSONResponse(status_code=401, content={"error": "bad signature"})
+        return JSONResponse(
+            status_code=401,
+            content={
+                "ok": False,
+                "outcome": "rejected",
+                "reason": "bad_signature",
+                "error": "bad signature",
+            },
+        )
     if not x_github_delivery:
-        return JSONResponse(status_code=400, content={"error": "missing delivery id"})
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "outcome": "rejected",
+                "reason": "missing_delivery_id",
+                "error": "missing delivery id",
+            },
+        )
     # Parse BEFORE touching the inbox: a malformed payload must not consume
     # the delivery id (GitHub's retry could never succeed, but an operator
     # replay of a corrected payload should not be blocked by a burned row).
     try:
         payload = json.loads(body.decode("utf-8") or "{}")
     except (ValueError, UnicodeDecodeError):
-        return JSONResponse(status_code=400, content={"error": "malformed payload"})
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "outcome": "rejected",
+                "reason": "malformed_payload",
+                "error": "malformed payload",
+            },
+        )
     if not isinstance(payload, dict):
-        return JSONResponse(status_code=400, content={"error": "malformed payload"})
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "outcome": "rejected",
+                "reason": "malformed_payload",
+                "error": "malformed payload",
+            },
+        )
 
     db = SessionLocal()
     try:
@@ -721,8 +860,17 @@ async def github_webhook(
             if row.state == "received":
                 # A previous attempt crashed after the durable commit but
                 # before its effects landed: process it now (idempotent).
-                return _process_delivery(db, row)
-            return {"ok": True, "duplicate": True}
+                return _delivery_response(db, row)
+            out = {
+                "ok": True,
+                "duplicate": True,
+                "outcome": "duplicate_delivery",
+                "reason": "duplicate_delivery",
+                "delivery": delivery_summary(row),
+            }
+            if row.task_id is not None:
+                out["task_id"] = row.task_id
+            return out
         # Durable trigger first. Nothing is processed until this row exists,
         # so a crash can never lose a signed delivery.
         row = WebhookDelivery(
@@ -743,10 +891,15 @@ async def github_webhook(
 
             db.rollback()
             if isinstance(exc, IntegrityError):
-                return {"ok": True, "duplicate": True}
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "outcome": "duplicate_delivery",
+                    "reason": "duplicate_delivery",
+                }
             raise
         db.refresh(row)
-        return _process_delivery(db, row)
+        return _delivery_response(db, row)
     finally:
         db.close()
 
@@ -757,27 +910,89 @@ def _utcnow():
     return datetime.now(timezone.utc)
 
 
-def _process_delivery(db: Session, row: WebhookDelivery) -> dict:
-    """Apply one durable delivery; mark it processed only after effects commit.
+def delivery_summary(row: WebhookDelivery) -> dict:
+    """JSON-safe inbox row: what the delivery was and what happened to it.
 
-    Handlers are idempotent (active-task dedupe + unique keys), so replaying a
-    `received` row after a crash is safe. A handler exception leaves the row in
-    `received` (surfaced as 500 so GitHub retries; the recovery sweep also
-    retries it) instead of silently swallowing the trigger.
+    The stored payload is deliberately excluded: bodies carry no secret, but
+    they are large and are not needed to answer "why is there no task?\".
     """
+    return {
+        "delivery_id": row.delivery_id,
+        "state": row.state,
+        "event": row.event_type or "",
+        "action": row.event_action or "",
+        "repository": row.repository or "",
+        "run_id": row.run_id or "",
+        "commit_sha": row.commit_sha or "",
+        "branch": row.branch or "",
+        "conclusion": row.conclusion or "",
+        "outcome": row.outcome or "",
+        "reason": row.reason or "",
+        "task_id": row.task_id,
+        "deduplicated": bool(row.deduplicated),
+        "enqueued": bool(row.enqueued),
+        "queue_error": row.queue_error or "",
+        "error": row.error or "",
+        "received_at": str(row.received_at) if row.received_at else "",
+        "processed_at": str(row.processed_at) if row.processed_at else "",
+    }
+
+
+def recent_deliveries(*, limit: int = 20, errors_only: bool = False) -> list[dict]:
+    """Newest inbox rows for diagnostics (no payloads). Never raises."""
+    db = SessionLocal()
+    try:
+        q = db.query(WebhookDelivery)
+        if errors_only:
+            q = q.filter(
+                WebhookDelivery.state.in_(("rejected", "failed"))
+                | WebhookDelivery.outcome.in_(("rejected", "enqueue_failed", "failed"))
+            )
+        rows = q.order_by(WebhookDelivery.id.desc()).limit(max(1, int(limit))).all()
+        return [delivery_summary(row) for row in rows]
+    except Exception:
+        return []
+    finally:
+        db.close()
+
+
+def _delivery_response(db: Session, row: WebhookDelivery):
+    """Process one delivery and return it with a truthful HTTP status."""
     from fastapi.responses import JSONResponse
 
+    body, status = _process_delivery(db, row)
+    return JSONResponse(status_code=status, content=body)
+
+
+def _process_delivery(db: Session, row: WebhookDelivery) -> tuple[dict, int]:
+    """Apply one durable delivery; record the outcome after effects commit.
+
+    Returns (body, http_status). `state` says what happened: `processed`
+    (task created, duplicate, or policy ignore), `rejected` (authorization or
+    configuration refusal — never a green 200), or `failed` (task created but
+    not started). Handlers are idempotent, so replaying a `received` row after
+    a crash is safe. A handler exception leaves the row in `received` (500, so
+    GitHub retries; the recovery sweep also retries it).
+
+    Every row records the event metadata and the decision, so "delivered but
+    ignored" is distinguishable from "never delivered" and from "processing
+    failed" without reading logs.
+    """
     try:
         payload = json.loads(row.payload or "{}")
     except (TypeError, ValueError):
         row.state = "rejected"
+        row.outcome = "rejected"
+        row.reason = "malformed_stored_payload"
         row.error = "malformed stored payload"
         row.processed_at = _utcnow()
         db.commit()
-        return {"ok": False, "error": "malformed payload"}
+        return {"ok": False, "outcome": "rejected", "error": "malformed payload"}, 422
     event = row.event_type or ""
     delivery_id = row.delivery_id
     try:
+        for key, value in _delivery_details(event, payload).items():
+            setattr(row, key, value)
         if event == "issues":
             out = _handle_issue(db, payload)
         elif event == "workflow_run":
@@ -785,13 +1000,48 @@ def _process_delivery(db: Session, row: WebhookDelivery) -> dict:
         elif event == "check_run":
             out = _handle_check_run(db, payload)
         else:
-            out = {"ok": True, "ignored": event}
+            # Keep `ignored` = the event name (existing contract) and name the
+            # policy decision separately.
+            out = {
+                "ok": True,
+                "ignored": event or "unknown",
+                "outcome": "ignored",
+                "reason": "unsupported_event",
+            }
         ok = bool(out.get("ok", True))
-        row.state = "processed" if ok else "rejected"
-        row.error = "" if ok else str(out.get("error") or out.get("ignored") or "")[:1000]
+        outcome = str(out.get("outcome") or ("task_created" if ok else "rejected"))[:32]
+        reason = str(out.get("reason") or out.get("ignored") or out.get("error") or "")
+        task_id = out.get("task_id")
+        row.outcome = outcome
+        row.reason = reason[:255]
+        row.task_id = int(task_id) if isinstance(task_id, int) else None
+        row.deduplicated = 1 if out.get("duplicate") else 0
+        row.enqueued = 1 if out.get("queued") else 0
+        row.queue_error = (
+            str(out.get("error") or "")[:512] if outcome == "enqueue_failed" else ""
+        )
+        if ok:
+            row.state = "processed"
+            row.error = ""
+        elif outcome == "enqueue_failed":
+            # The inbox work succeeded (the task row exists); only the job did
+            # not reach Redis. `outcome` + `queue_error` carry that failure so
+            # a green `state` never hides it.
+            row.state = "processed"
+            row.error = str(out.get("error") or "")[:1000]
+        else:
+            row.state = "rejected"
+            row.error = reason[:1000]
         row.processed_at = _utcnow()
         db.commit()
-        return out
+        if ok:
+            return out, 200
+        # A created task that could not be enqueued is not a delivery failure:
+        # the row exists, the inbox records `state=failed`, and the queued
+        # reconciler retries the job every 60s. GitHub would only redeliver the
+        # same event forever. Refusals are different: nothing was created, so
+        # GitHub must show the delivery as failed.
+        return out, (200 if outcome == "enqueue_failed" else 422)
     except Exception as exc:
         # Keep state=received so the retry path can finish the effects.
         try:
@@ -810,10 +1060,11 @@ def _process_delivery(db: Session, row: WebhookDelivery) -> dict:
         except Exception:
             db.rollback()
         log.exception("webhook delivery %s failed", delivery_id)
-        return JSONResponse(
-            status_code=500,
-            content={"ok": False, "error": "delivery processing failed; retry"},
-        )
+        return {
+            "ok": False,
+            "outcome": "failed",
+            "error": "delivery processing failed; retry",
+        }, 500
 
 
 def _prune_deliveries(db: Session) -> int:
@@ -828,7 +1079,7 @@ def _prune_deliveries(db: Session) -> int:
         removed = (
             db.query(WebhookDelivery)
             .filter(
-                WebhookDelivery.state.in_(("processed", "rejected")),
+                WebhookDelivery.state.in_(("processed", "rejected", "failed")),
                 WebhookDelivery.created_at.isnot(None),
                 WebhookDelivery.created_at < cutoff,
             )
@@ -869,8 +1120,12 @@ def reprocess_pending_deliveries(*, stale_s: int | None = None, limit: int = 20)
         failed = 0
         for row in rows:
             try:
-                out = _process_delivery(db, row)
-                if isinstance(out, dict) and out.get("ok", True):
+                body, _status = _process_delivery(db, row)
+                # A created-but-not-enqueued task is a queue problem, not a
+                # processing failure: the durable effect landed and the queued
+                # reconciler owns the retry. Counting it as failed made every
+                # sweep look broken while Redis was down.
+                if body.get("ok", True) or body.get("outcome") == "enqueue_failed":
                     done += 1
                 else:
                     failed += 1
@@ -903,7 +1158,7 @@ def _handle_issue(db: Session, payload: dict) -> dict:
     _ = labels
     repo_name = payload.get("repository", {}).get("full_name", "")
     if not repo_name:
-        return {"ok": False, "error": "missing repository"}
+        return _rejected("issues", "missing_repository")
     issue = payload.get("issue", {})
     installation_id = str((payload.get("installation") or {}).get("id", ""))
     repo, owner_id, reason = _trigger_repo(
@@ -911,10 +1166,16 @@ def _handle_issue(db: Session, payload: dict) -> dict:
     )
     if repo is None:
         # Connected repos only: an account-wide App install is not consent.
-        return _ignored("issues", reason, repository=repo_name)
+        return _rejected("issues", reason, repository=repo_name)
     dup = _active_issue_task(db, repo_name=repo_name, number=issue.get("number"))
     if dup is not None:
-        return {"ok": True, "task_id": dup.id, "duplicate": "active_task"}
+        return {
+            "ok": True,
+            "task_id": dup.id,
+            "duplicate": "active_task",
+            "outcome": "duplicate_task",
+            "reason": "active_task",
+        }
     task = Task(
         repository=repo_name,
         repository_id=repo.id,
@@ -939,18 +1200,20 @@ def _handle_issue(db: Session, payload: dict) -> dict:
         db.rollback()
         dup = _active_issue_task(db, repo_name=repo_name, number=issue.get("number"))
         if dup is not None:
-            return {"ok": True, "task_id": dup.id, "duplicate": "active_task"}
+            return {
+                "ok": True,
+                "task_id": dup.id,
+                "duplicate": "active_task",
+                "outcome": "duplicate_task",
+                "reason": "active_task",
+            }
         raise
     db.refresh(task)
     _event(
         db, task.id, "TASK_CREATED", {"trigger": "issue", "issue": task.issue_number}
     )
     db.commit()
-    queue = _start_task(db, task.id)
-    out = {"ok": True, "task_id": task.id, "queued": bool(queue.get("enqueued"))}
-    if not queue.get("enqueued"):
-        out["error"] = str(queue.get("error") or "queue unavailable")[:300]
-    return out
+    return _task_result(task.id, _start_task(db, task.id))
 
 
 def _handle_workflow_run(db: Session, payload: dict) -> dict:
@@ -967,13 +1230,13 @@ def _handle_workflow_run(db: Session, payload: dict) -> dict:
         )
     repo_name = payload.get("repository", {}).get("full_name", "")
     if not repo_name:
-        return {"ok": False, "error": "missing repository"}
+        return _rejected("workflow_run", "missing_repository")
     installation_id = str((payload.get("installation") or {}).get("id", ""))
     repo, owner_id, reason = _trigger_repo(
         db, repo_name=repo_name, installation_id=installation_id
     )
     if repo is None:
-        return _ignored("workflow_run", reason, repository=repo_name)
+        return _rejected("workflow_run", reason, repository=repo_name)
     branch = str(run.get("head_branch") or "")
     if _branch_ignored(branch):
         return _ignored(
@@ -1010,7 +1273,13 @@ def _handle_workflow_run(db: Session, payload: dict) -> dict:
     key = _dedupe_key(repo_name, sha)
     dup = _existing_ci_task(db, repo_name=repo_name, sha=sha, key=key)
     if dup is not None:
-        return {"ok": True, "task_id": dup.id, "duplicate": "dedupe_key"}
+        return {
+            "ok": True,
+            "task_id": dup.id,
+            "duplicate": "dedupe_key",
+            "outcome": "duplicate_task",
+            "reason": "dedupe_key",
+        }
     base_excerpt = f"workflow {workflow} failed on {branch}"
     task = Task(
         repository=repo_name,
@@ -1034,7 +1303,13 @@ def _handle_workflow_run(db: Session, payload: dict) -> dict:
     )
     task, duplicate = _insert_task(db, task, dedupe_key=key)
     if duplicate:
-        return {"ok": True, "task_id": task.id, "duplicate": duplicate}
+        return {
+            "ok": True,
+            "task_id": task.id,
+            "duplicate": duplicate,
+            "outcome": "duplicate_task",
+            "reason": duplicate,
+        }
     _event(
         db,
         task.id,
@@ -1063,11 +1338,7 @@ def _handle_workflow_run(db: Session, payload: dict) -> dict:
         limit=20000,
     )
     db.commit()
-    queue = _start_task(db, task.id)
-    out = {"ok": True, "task_id": task.id, "queued": bool(queue.get("enqueued"))}
-    if not queue.get("enqueued"):
-        out["error"] = str(queue.get("error") or "queue unavailable")[:300]
-    return out
+    return _task_result(task.id, _start_task(db, task.id))
 
 
 def _handle_check_run(db: Session, payload: dict) -> dict:
@@ -1088,7 +1359,7 @@ def _handle_check_run(db: Session, payload: dict) -> dict:
         db, repo_name=repo_name, installation_id=installation_id
     )
     if repo is None:
-        return _ignored("check_run", reason, repository=repo_name)
+        return _rejected("check_run", reason, repository=repo_name)
     suite = run.get("check_suite") or {}
     branch = str(run.get("head_branch") or suite.get("head_branch") or "")
     if _branch_ignored(branch):
@@ -1118,7 +1389,13 @@ def _handle_check_run(db: Session, payload: dict) -> dict:
     key = _dedupe_key(repo_name, sha)
     dup = _existing_ci_task(db, repo_name=repo_name, sha=sha, key=key)
     if dup is not None:
-        return {"ok": True, "task_id": dup.id, "duplicate": "dedupe_key"}
+        return {
+            "ok": True,
+            "task_id": dup.id,
+            "duplicate": "dedupe_key",
+            "outcome": "duplicate_task",
+            "reason": "dedupe_key",
+        }
     job = str(run.get("name") or "")
     run_id = _run_id_from_url(run.get("html_url", ""))
     base_excerpt = f"check {job} failed"
@@ -1144,7 +1421,13 @@ def _handle_check_run(db: Session, payload: dict) -> dict:
     )
     task, duplicate = _insert_task(db, task, dedupe_key=key)
     if duplicate:
-        return {"ok": True, "task_id": task.id, "duplicate": duplicate}
+        return {
+            "ok": True,
+            "task_id": task.id,
+            "duplicate": duplicate,
+            "outcome": "duplicate_task",
+            "reason": duplicate,
+        }
     _event(
         db,
         task.id,
@@ -1170,8 +1453,4 @@ def _handle_check_run(db: Session, payload: dict) -> dict:
         limit=20000,
     )
     db.commit()
-    queue = _start_task(db, task.id)
-    out = {"ok": True, "task_id": task.id, "queued": bool(queue.get("enqueued"))}
-    if not queue.get("enqueued"):
-        out["error"] = str(queue.get("error") or "queue unavailable")[:300]
-    return out
+    return _task_result(task.id, _start_task(db, task.id))

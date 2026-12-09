@@ -157,16 +157,32 @@ Never contains the client secret, private key or any token.
 
 No session. Requires `X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`.
 
-Responses:
+Responses (every one carries `outcome`; see the full table in
+[GitHub webhooks](../integrations/github-webhooks.md)):
 
 ```json
-{"ok": true, "task_id": 12, "queued": true}
-{"ok": true, "task_id": 12, "queued": true, "duplicate": "active_task"}
-{"ok": true, "ignored": "duplicate_delivery"}
-{"ok": true, "ignored": "repository_not_connected"}
+{"ok": true, "outcome": "task_created", "task_id": 12, "queued": true}
+{"ok": true, "outcome": "duplicate_task", "task_id": 12, "duplicate": "active_task"}
+{"ok": true, "outcome": "duplicate_delivery", "delivery": {"task_id": 12}}
+{"ok": true, "outcome": "ignored", "ignored": "workflow_run.success"}
+{"ok": false, "outcome": "enqueue_failed", "task_id": 13, "error": "redis unavailable"}
 ```
 
-`401`/`400` on signature failure. See [GitHub webhooks](../integrations/github-webhooks.md).
+| Status | Meaning |
+| --- | --- |
+| `200` | Accepted (task, duplicate, or policy ignore) |
+| `400` | Missing delivery id or malformed payload |
+| `401` | Bad signature |
+| `422` | Rejected: repository not connected, installation mismatch, no unambiguous owner |
+| `500` | Handler raised; the delivery stays `received` for retry |
+| `503` | `GITHUB_WEBHOOK_SECRET` is not configured |
+
+### `GET /api/admin/diagnostics`
+
+Admin. Pipeline state without credentials: database, Redis, RQ workers, queue
+depth, webhook trigger policy, the 20 newest deliveries with `outcome` and
+`reason`, the newest rejected/failed deliveries, and tasks whose enqueue failed.
+Never returns the webhook secret, tokens or keys.
 
 ## Repositories
 
@@ -321,6 +337,16 @@ Auth + **admin**.
 
 ```json
 {"ok": true, "queue": "fixhub", "count": 0, "workers": 1, "db_queued": 0, "db_queued_stale": 0}
+```
+
+### `GET /api/queue/status`
+
+Auth (any signed-in user). The same worker/queue booleans and counts without the
+Redis host, so the dashboard can report "worker offline" truthfully instead of
+showing an admin-only 403 as an outage:
+
+```json
+{"ok": true, "workers": 1, "count": 0, "db_queued": 0, "db_queued_stale": 0}
 ```
 
 `ok: false` with an error string when Redis is unreachable.

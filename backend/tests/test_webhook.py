@@ -147,7 +147,8 @@ def test_issue_unconnected_repo_creates_no_task(db):
     _own(db)  # connected repo is acme/demo
     c = TestClient(app)
     r = _post(c, _issue(number=70, repo="acme/not-connected"), "d-unconn", "issues")
-    assert r.status_code == 200, r.text
+    # Refused for authorization, not accepted: GitHub must see a failure.
+    assert r.status_code == 422, r.text
     assert r.json().get("ignored") == "repository_not_connected"
     assert db.query(Task).count() == 0
 

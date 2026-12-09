@@ -57,7 +57,7 @@ function baseRoutes(
   return {
     "GET /api/auth/me": () => json(USER),
     "GET /api/tasks": () => json([]),
-    "GET /api/queue/health": () => json({ ok: true, workers: 1 }),
+    "GET /api/queue/status": () => json({ ok: true, workers: 1, count: 0 }),
     "GET /api/github/config": () =>
       json({
         install_url: INSTALL_URL,
@@ -465,5 +465,53 @@ describe("FixHub authentication", () => {
         (call) => call.method === "POST" && call.url === "/api/auth/logout",
       ),
     ).toBe(true);
+  });
+});
+
+describe("Task list refresh", () => {
+  const CI_TASK = {
+    id: 42,
+    repository: "acme/demo",
+    trigger_type: "ci",
+    issue_number: null,
+    issue_title: "",
+    status: "QUEUED",
+    branch: "",
+    commit_sha: "abc123",
+    pr_number: null,
+    pr_url: null,
+    error: "",
+    created_at: "2026-12-09T00:00:00Z",
+    updated_at: "2026-12-09T00:00:00Z",
+  };
+
+  it("shows a webhook-created CI task after the poll interval", async () => {
+    let tasks: unknown[] = [];
+    await renderAuthed(
+      baseRoutes(() => json([]), {
+        "GET /api/tasks": () => json(tasks),
+      }),
+    );
+    expect(screen.queryByText("ci · acme/demo")).toBeNull();
+
+    // The webhook creates the task on the server; the open dashboard must pick
+    // it up on its normal 8s refresh, without a page reload. The interval was
+    // created with real timers, so the test waits for one real tick.
+    tasks = [CI_TASK];
+
+    expect(
+      await screen.findByText("ci · acme/demo", {}, { timeout: 10_000 }),
+    ).not.toBeNull();
+    expect(screen.getAllByText("QUEUED").length).toBeGreaterThan(0);
+  }, 15_000);
+
+  it("reports a failed task refresh instead of showing a stale empty list", async () => {
+    await renderAuthed(
+      baseRoutes(() => json([]), {
+        "GET /api/tasks": () => json({ detail: "backend down" }, 500),
+      }),
+    );
+
+    expect(await screen.findByText("backend down")).not.toBeNull();
   });
 });

@@ -1346,6 +1346,127 @@ def queue_health(user: User = Depends(require_admin)) -> dict:
     return _queue.queue_health()
 
 
+@app.get("/api/queue/status")
+def queue_status(user: User = Depends(get_current_user)) -> dict:
+    """Non-secret queue state for the signed-in dashboard.
+
+    `/api/queue/health` stays admin-only, but the header must not claim
+    "worker offline" just because the viewer is not an admin: that hid a real
+    "no worker is consuming jobs" condition from the task owner.
+    """
+    from app.tasks import queue as _queue
+
+    health = _queue.queue_health()
+    if not health.get("ok"):
+        return {
+            "ok": False,
+            "workers": None,
+            "count": None,
+            "error": str(health.get("error") or "redis unavailable")[:200],
+        }
+    # Field names match what the dashboard already reads (`count`, not `queued`).
+    return {
+        "ok": True,
+        "workers": health.get("workers"),
+        "count": health.get("count"),
+        "db_queued": health.get("db_queued"),
+        "db_queued_stale": health.get("db_queued_stale"),
+    }
+
+
+@app.get("/api/admin/diagnostics")
+def admin_diagnostics(
+    user: User = Depends(require_admin), db: Session = Depends(_db)
+) -> dict:
+    """Admin-only pipeline diagnostics: the answer to "why is there no task?".
+
+    Reports database, Redis, worker, queue depth, recent webhook delivery
+    outcomes (with their exact reason), recent processing errors and tasks that
+    were created but never started. It never returns webhook secrets, GitHub
+    tokens, private keys or any other credential.
+    """
+    from datetime import datetime, timezone
+
+    from app.github import webhook as _wh
+    from app.tasks import queue as _queue
+
+    db_ok, db_error = False, ""
+    try:
+        from sqlalchemy import text as _text
+
+        db.execute(_text("SELECT 1"))
+        db_ok = True
+    except Exception as exc:
+        db_error = type(exc).__name__
+
+    health = _queue.queue_health()
+    queue: dict = {
+        "ok": bool(health.get("ok")),
+        "name": health.get("queue") or settings.QUEUE_NAME,
+    }
+    if health.get("ok"):
+        queue.update(
+            {
+                "workers": health.get("workers"),
+                "depth": health.get("count"),
+                "db_queued": health.get("db_queued"),
+                "db_queued_stale": health.get("db_queued_stale"),
+            }
+        )
+    else:
+        queue["error"] = str(health.get("error") or "redis unavailable")[:200]
+
+    recent = _wh.recent_deliveries(limit=20)
+    recent_errors = _wh.recent_deliveries(limit=20, errors_only=True)
+    enqueue_failures = [
+        {
+            "task_id": t.id,
+            "repository": t.repository,
+            "status": t.status,
+            "error": (t.error or "")[:300],
+            "created_at": str(t.created_at),
+        }
+        for t in (
+            db.query(Task)
+            .filter(Task.error.like("not started:%"))
+            .order_by(Task.id.desc())
+            .limit(20)
+            .all()
+        )
+    ]
+    queued = db.query(Task).filter(Task.status == "QUEUED").count()
+    return {
+        "ok": db_ok and bool(health.get("ok")),
+        "env": settings.ENV,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "api": {"status": "ok"},
+        "database": {"ok": db_ok, **({"error": db_error} if db_error else {})},
+        "queue": queue,
+        "webhook": {
+            "secret_configured": bool((settings.GITHUB_WEBHOOK_SECRET or "").strip()),
+            "endpoint": "/webhooks/github",
+            "events": settings.CI_TRIGGER_EVENTS,
+            "failure_conclusions": settings.CI_FAILURE_CONCLUSIONS,
+            "branch_policy": settings.CI_BRANCH_POLICY,
+            "branch_allowlist": settings.CI_BRANCH_ALLOWLIST,
+            "ignore_branch_prefixes": settings.CI_IGNORE_BRANCH_PREFIXES,
+            "workflow_allowlist": settings.CI_WORKFLOW_ALLOWLIST,
+            "subscription_warning": (
+                ""
+                if recent
+                else (
+                    "no delivery has ever been recorded: check the GitHub "
+                    "App webhook URL (/webhooks/github) and its Workflow run "
+                    "event subscription"
+                )
+            ),
+            "recent": recent,
+            "recent_errors": recent_errors,
+        },
+        "tasks": {"queued": queued, "enqueue_failures": enqueue_failures},
+    }
+
+
 @app.post("/api/tasks/cancel-unconnected")
 def cancel_unconnected_tasks(
     request: Request,

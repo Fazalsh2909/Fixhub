@@ -145,7 +145,8 @@ export const api = {
   cancelTask: (id: number) => F(`/api/tasks/${id}/cancel`, { method: "POST" }).then(j),
   fromIssue: (repository: string, issue_number: number) =>
     postJSON("/api/tasks/from-issue", { repository, issue_number }),
-  queueHealth: () => F("/api/queue/health").then(j),
+  // Non-secret queue state; /api/queue/health stays admin-only.
+  queueHealth: () => F("/api/queue/status").then(j),
   // IDE
   files: (id: number, path = ".") => F(`/api/tasks/${id}/files?path=${encodeURIComponent(path)}`).then(j),
   readFile: (id: number, path: string) => F(`/api/tasks/${id}/file?path=${encodeURIComponent(path)}`).then(j),

@@ -79,30 +79,70 @@ A task is created only for a **connected** repository:
 backend/app/github/webhook.py::_connected_repo
 ```
 
-An App installation is account-wide. Without an explicit connect (`repositories.installation_id` set and verified), the event is ignored with `repository_not_connected` and no row is created. Repositories are never auto-created by a webhook.
+An App installation is account-wide. Without an explicit connect (`repositories.installation_id` set and verified), the delivery is rejected with `repository_not_connected` (HTTP 422, delivery row `rejected`) and no task is created. Repositories are never auto-created by a webhook.
+
+Task ownership comes from the repository row's `owner_id`. When that is empty,
+the owner is resolved from a *unique* verified GitHub identity for the
+installation. If several FixHub accounts share one installation and no identity
+match is unique, the delivery is rejected (`unconnected_installation`) instead
+of assigning the task to an arbitrary account.
 
 ## Response shapes
 
-| Situation | Body |
-| --- | --- |
-| Task created | `{ok: true, task_id, queued}` |
-| Duplicate delivery | `{ok: true, ignored: "duplicate_delivery"}` (or the existing task) |
-| Duplicate active task | `{ok: true, task_id, queued, duplicate: "active_task"}` |
-| Policy-ignored event | `{ok: true, ignored: "<reason>"}` |
-| Unconnected repository | `{ok: true, ignored: "repository_not_connected"}` |
-| Bad signature | error status with a JSON detail |
-| Internal error | recorded on the delivery row; the endpoint does not leak a traceback |
+Every response carries `outcome`, so the body (and GitHub's Recent Deliveries
+page) never says "success" for an event that produced no work.
+
+| Situation | HTTP | `outcome` | Body |
+| --- | --- | --- | --- |
+| Task created and enqueued | 200 | `task_created` | `{ok: true, task_id, queued: true}` |
+| Task created, queue down or capped | 200 | `task_created` / `enqueue_failed` | `ok` is `false` for `enqueue_failed`; `error` names the queue failure. The row exists and the queued reconciler retries it |
+| Duplicate delivery id | 200 | `duplicate_delivery` | the stored task id (if any) plus `delivery` metadata |
+| Duplicate active task | 200 | `duplicate_task` | `{task_id, duplicate: "dedupe_key"}` |
+| Policy-ignored event | 200 | `ignored` | `{ignored: "<reason>", reason}` |
+| Unconnected repository / installation mismatch | 422 | `rejected` | `{ignored: "repository_not_connected", error}` |
+| Missing delivery id / malformed payload | 400 | `rejected` | `{reason: "missing_delivery_id"}` |
+| Bad signature | 401 | `rejected` | `{reason: "bad_signature"}` |
+| `GITHUB_WEBHOOK_SECRET` not set | 503 | `misconfigured` | `{reason: "webhook_secret_missing"}` |
+| Handler exception | 500 | `failed` | the delivery stays `received`; GitHub retries and the sweep replays it |
+
+An `ignored` event is a policy decision; `rejected` means authorization or
+configuration refused it; `failed` means processing raised. They are different
+states in the inbox too.
 
 ## Durable inbox and replay
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `WEBHOOK_DELIVERY_RETENTION_HOURS` | 168 | How long processed deliveries are kept |
+| `WEBHOOK_DELIVERY_RETENTION_HOURS` | 168 | How long terminal deliveries are kept |
 | `WEBHOOK_DELIVERY_STALE_S` | 300 | A `received` row older than this is replayed |
+
+Each row also records, for that delivery: `event_action`, `repository`,
+`run_id`, `commit_sha`, `branch`, `conclusion`, `outcome`, `reason`, `task_id`,
+`deduplicated`, `enqueued` and `queue_error`. That is enough to tell "never
+delivered" from "delivered and ignored by policy" from "task created but the
+worker never started" without reading application logs.
 
 `reprocess_pending_deliveries()` is called from the recovery sweep every 300 s. It re-applies rows stuck in `received` — the signature of a crash between the durable commit and its effects. Handlers are idempotent, so replay cannot duplicate a task.
 
 Expired rows are pruned by `_prune_deliveries`.
+
+## Diagnosing a missing task
+
+Use `GET /api/admin/diagnostics` (admin only). It reports database and Redis
+connectivity, RQ worker count and queue depth, the trigger policy in force,
+the 20 newest deliveries with their `outcome` and `reason`, the newest rejected
+or failed deliveries, and tasks whose enqueue failed. It never returns the
+webhook secret, GitHub tokens or private keys.
+
+| Symptom in diagnostics | Stage that stopped | Check |
+| --- | --- | --- |
+| `webhook.recent` is empty and `subscription_warning` is set | GitHub never reached the endpoint | App webhook URL (`https://<host>/webhooks/github`) and the **Workflow run** event subscription |
+| `secret_configured: false`, or the endpoint answers 503 | Configuration | Set `GITHUB_WEBHOOK_SECRET` to the App's webhook secret and restart |
+| Recent rows `rejected`, `reason: repository_not_connected` | Repository gate | Connect the repository in FixHub |
+| Recent rows `ignored`, `reason: workflow_run.success` or `fixhub_branch` | Trigger policy | Expected; check `CI_TRIGGER_EVENTS`, `CI_BRANCH_POLICY`, `CI_IGNORE_BRANCH_PREFIXES` |
+| Recent rows `duplicate_task` | Dedupe | Expected: one task per connected revision while it is active |
+| `outcome: enqueue_failed`, `tasks.enqueue_failures` filled | Queue | Redis reachability, `workers: 0`, worker logs |
+| Task exists, `workers: 0` | Worker | Start the worker service (it listens on `QUEUE_NAME`) |
 
 ## Local development
 
@@ -114,7 +154,7 @@ There is no dead-letter queue and no scheduled catch-up poll of missed runs. If 
 
 ## Testing
 
-`backend/tests/test_webhook.py` (25 test functions) covers signature verification, delivery dedupe, trigger policy, CI context assembly, dedupe keys and unconnected-repository behaviour. These are unit tests against a test database with mocked GitHub calls — they do not exercise a live webhook.
+`backend/tests/test_webhook.py` covers signature verification, delivery dedupe, trigger policy, CI context assembly, dedupe keys and unconnected-repository behaviour. `backend/tests/test_webhook_pipeline.py` follows one failed `workflow_run.completed` from delivery to `/api/tasks`: one task per revision, success/non-completed ignored, unconnected and mismatched installations rejected, duplicate deliveries, FixHub branch failures left to the watcher, queue failure plus reconciler recovery, ownership across two accounts sharing one installation, and admin diagnostics. All external services are mocked; no GitHub, Redis or live LLM is used.
 
 ## Next
 

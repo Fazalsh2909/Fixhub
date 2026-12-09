@@ -207,6 +207,23 @@ class WebhookDelivery(Base):
     event_type: Mapped[str] = mapped_column(String(64), default="")
     payload: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str] = mapped_column(Text, default="")
+    # Per-delivery diagnostics (0013). They answer "what happened to this
+    # delivery?" without reading application logs: which GitHub object it was
+    # about, what the pipeline decided, and whether the task reached the queue.
+    event_action: Mapped[str] = mapped_column(String(64), default="")
+    repository: Mapped[str] = mapped_column(String(255), default="")
+    run_id: Mapped[str] = mapped_column(String(128), default="")
+    commit_sha: Mapped[str] = mapped_column(String(128), default="")
+    branch: Mapped[str] = mapped_column(String(255), default="")
+    conclusion: Mapped[str] = mapped_column(String(64), default="")
+    # task_created | duplicate_task | duplicate_delivery | ignored | rejected
+    # | enqueue_failed | failed
+    outcome: Mapped[str] = mapped_column(String(32), default="")
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deduplicated: Mapped[int] = mapped_column(Integer, default=0)
+    enqueued: Mapped[int] = mapped_column(Integer, default=0)
+    queue_error: Mapped[str] = mapped_column(String(512), default="")
     received_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

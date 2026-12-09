@@ -170,8 +170,8 @@ def test_webhook_handler_failure_keeps_delivery_replayable(db, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(_wh, "_handle_issue", boom)
-    resp = _wh._process_delivery(db, row)
-    assert getattr(resp, "status_code", 200) == 500
+    body, status = _wh._process_delivery(db, row)
+    assert status == 500 and body["outcome"] == "failed"
     db.expire_all()
     row = db.query(WebhookDelivery).filter_by(delivery_id="boom-1").first()
     assert row.state == "received"  # effects never committed
@@ -179,8 +179,11 @@ def test_webhook_handler_failure_keeps_delivery_replayable(db, monkeypatch):
 
     # Restored handler + retry finishes the delivery exactly once.
     monkeypatch.setattr(_wh, "_handle_issue", real)
-    out = _wh._process_delivery(db, row)
-    assert out.get("ok") is True
+    body, status = _wh._process_delivery(db, row)
+    # The task is created; with no Redis in tests the job is not enqueued, so
+    # `ok` is False and `outcome` says why. Either way the delivery is done.
+    assert body.get("task_id") and status == 200
+    assert body.get("outcome") in ("task_created", "enqueue_failed")
     db.expire_all()
     row = db.query(WebhookDelivery).filter_by(delivery_id="boom-1").first()
     assert row.state == "processed"
@@ -245,7 +248,9 @@ def test_webhook_inbox_prunes_only_terminal_rows(db, monkeypatch):
 
     # Simulate a delivery that still cannot be processed: it must survive
     # pruning so the next sweep can retry it.
-    monkeypatch.setattr(_wh, "_process_delivery", lambda db_, row: object())
+    monkeypatch.setattr(
+        _wh, "_process_delivery", lambda db_, row: ({"ok": False}, 500)
+    )
     out = _wh.reprocess_pending_deliveries(stale_s=0)
     assert out["pruned"] == 2
     db.expire_all()
