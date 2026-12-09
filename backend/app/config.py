@@ -212,6 +212,15 @@ class Settings(BaseSettings):
     # Queue (RQ/Redis). Webhooks enqueue; `worker` service runs jobs.
     REDIS_URL: str = "redis://localhost:6379/0"
     QUEUE_NAME: str = "fixhub"
+    # Queue lifecycle (autonomous execution). The reconciler re-enqueues a
+    # QUEUED task that has no live job, with bounded exponential backoff so a
+    # broken Redis is never hammered every tick. A task that stays queued
+    # longer than QUEUE_STUCK_AFTER_S records an explicit, actionable reason
+    # instead of waiting silently. The worker publishes a short-lived readiness
+    # heartbeat so "a worker is available" is a measured fact, not a guess.
+    QUEUE_RETRY_MAX_DELAY_S: int = 600
+    QUEUE_STUCK_AFTER_S: int = 900
+    WORKER_HEARTBEAT_TTL_S: int = 60
     # Phase 2 auth: opaque DB-backed sessions (raw token only in HttpOnly cookie).
     # Secrets come ONLY from environment variables.
     AUTH_COOKIE_NAME: str = "fixhub_session"

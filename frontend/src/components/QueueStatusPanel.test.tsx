@@ -41,6 +41,26 @@ describe("QueueStatusPanel", () => {
     expect(screen.queryByText("Jobs in Redis queue")).toBeNull();
   });
 
+  it("trusts the heartbeat over a registered-but-dead worker", () => {
+    render(
+      <QueueStatusPanel
+        queue={{ ok: true, workers: 2, workers_ready: 0, workers_registered: 2, workers_stale: 2, count: 1 }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("No worker reporting ready")).not.toBeNull();
+    expect(screen.getByText(/none reports a readiness heartbeat/i)).not.toBeNull();
+    expect(screen.getByText("Registered but not ready")).not.toBeNull();
+  });
+
+  it("shows a ready worker even when the registry count is unreadable", () => {
+    render(
+      <QueueStatusPanel queue={{ ok: true, workers: -1, workers_ready: 1, count: 0 }} onRefresh={vi.fn()} />,
+    );
+    expect(screen.getByText("Worker available")).not.toBeNull();
+    expect(screen.getByText("Workers ready")).not.toBeNull();
+  });
+
   it("refreshes only on the explicit refresh action", () => {
     const onRefresh = vi.fn();
     render(<QueueStatusPanel queue={{ ok: true, workers: 1, count: 0 }} onRefresh={onRefresh} />);

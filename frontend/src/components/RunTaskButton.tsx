@@ -39,7 +39,7 @@ export default function RunTaskButton({ task, onChanged, reconnectHref, compact 
     setBusy(false);
   }, [task.id, task.status]);
 
-  const hint = queuedHint(task.status, queue);
+  const hint = queuedHint(task.status, queue, Boolean(task.queue_stuck));
 
   const start = useCallback(async () => {
     if (busyRef.current) return;
@@ -126,11 +126,18 @@ export default function RunTaskButton({ task, onChanged, reconnectHref, compact 
         <Button
           type="button"
           size="sm"
-          variant="primary"
+          // A QUEUED task is already on the queue: this is a nudge, not the
+          // normal way to start a CI task, so it stays de-emphasized.
+          variant={control.kind === "run" ? "ghost" : "primary"}
           disabled={busy}
           aria-busy={busy || undefined}
           aria-label={ariaLabel}
-          title={hint || (control.kind === "run" ? "Send this task to the queue" : "Send this task back to the queue")}
+          title={
+            hint ||
+            (control.kind === "run"
+              ? "FixHub queues this automatically; use this to nudge a stalled queue"
+              : "Send this task back to the queue")
+          }
           onClick={() => {
             if (control.confirm) setConfirming(true);
             else void start();

@@ -175,21 +175,32 @@ export function queuedHint(
   queue: {
     ok?: boolean;
     workers?: number | null;
+    workers_ready?: number | null;
     count?: number | null;
     db_queued_stale?: number | null;
     error?: string;
   } | null,
+  /** The backend recorded that automatic recovery cannot make progress. */
+  stuck = false,
 ): string {
   if ((status || "").toUpperCase() !== "QUEUED") return "";
-  if (!queue) return "Queued. Waiting for the first queue check.";
+  if (!queue) {
+    return "Queued automatically. The task is waiting for a worker, and FixHub retries it automatically.";
+  }
+  // Readiness is measured from the worker heartbeat; a registered-but-dead
+  // worker is not available. Fall back to the registered count when unknown.
+  const ready = queue.workers_ready != null ? queue.workers_ready : queue.workers;
   if (!queue.ok) {
-    return "Queued, but the queue could not be reached. Redis may be unavailable, or there is no worker.";
+    return "Queued, but the queue could not be reached. FixHub keeps retrying automatically.";
   }
-  if (queue.workers === 0) {
-    return "Queued. No worker is consuming jobs yet, so this task waits in the queue.";
+  if (ready === 0) {
+    return "Queued. No worker is reporting ready, so this task waits. FixHub retries automatically.";
   }
-  if (queue.workers != null && queue.workers > 0) {
-    return "Queued. A worker is available; this task is waiting for its turn.";
+  if (stuck) {
+    return "This task is still queued. FixHub keeps retrying it automatically; the task holds the reason it has not started.";
   }
-  return "Queued. Waiting for a worker to pick it up.";
+  if (ready != null && ready > 0) {
+    return "Queued. A worker is available; this task is waiting for its turn. No action needed.";
+  }
+  return "Queued. FixHub retries this job automatically until a worker starts it.";
 }

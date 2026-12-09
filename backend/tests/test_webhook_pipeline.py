@@ -318,7 +318,12 @@ def test_queue_failure_is_visible_and_recoverable(db, monkeypatch):
 
     from app.db.database import utcnow
 
-    task.created_at = utcnow() - timedelta(minutes=5)
+    # The queue clock starts at the enqueue attempt, and automatic retries
+    # respect the backoff window: this is the state one wait later.
+    earlier = utcnow() - timedelta(minutes=5)
+    task.created_at = earlier
+    task.queued_at = earlier
+    task.queue_attempt_at = earlier
     db.commit()
 
     out = reconciler.requeue_orphaned()
@@ -530,13 +535,21 @@ def test_queue_status_is_safe_for_any_signed_in_user(db, monkeypatch):
     r = c.get("/api/queue/status")
 
     assert r.status_code == 200
-    assert r.json() == {
+    body = r.json()
+    assert body == {
         "ok": True,
         "workers": 1,
         "count": 3,
         "db_queued": 3,
         "db_queued_stale": 1,
+        # Readiness fields: unreadable here, so they stay null (never a guess).
+        "workers_ready": None,
+        "workers_registered": None,
+        "workers_stale": None,
+        "worker_heartbeat": None,
     }
+    # No credentials may ever leak through the status endpoint.
+    assert "secret" not in r.text
 
 
 @pytest.mark.parametrize("event", ["push", "installation"])

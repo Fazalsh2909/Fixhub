@@ -493,6 +493,43 @@ export function findingsOf(reviews: AgentReviewView[]): {
   return reviews.flatMap((review) => review.findings.map((finding) => ({ review, finding })));
 }
 
+/** Server timestamps arrive as `YYYY-MM-DD HH:MM:SS+00:00`; make them parseable. */
+function ts(value: string | null | undefined): number {
+  if (!value) return NaN;
+  const iso = value.includes("T") ? value : value.replace(" ", "T");
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/** Seconds this task waited for a worker, separate from the task age.
+ *
+ *  While the task is QUEUED the clock keeps running; after a worker claimed it
+ *  the value is frozen at claim time. Only recorded timestamps are used — no
+ *  estimate is invented when the backend did not send them. */
+export function queueWaitSeconds(
+  task: {
+    status?: string;
+    queued_at?: string;
+    claimed_at?: string;
+    queue_wait_s?: number | null;
+  },
+  now: number = Date.now(),
+): number | null {
+  const status = (task.status || "").toUpperCase();
+  const recorded = typeof task.queue_wait_s === "number" ? task.queue_wait_s : null;
+  const entered = ts(task.queued_at);
+  if (status === "QUEUED") {
+    if (Number.isFinite(entered)) return Math.max(0, Math.round((now - entered) / 1000));
+    return recorded;
+  }
+  if (recorded != null) return recorded;
+  const claimed = ts(task.claimed_at);
+  if (Number.isFinite(entered) && Number.isFinite(claimed)) {
+    return Math.max(0, Math.round((claimed - entered) / 1000));
+  }
+  return null;
+}
+
 /** Elapsed time between two real timestamps; empty when either is unknown. */
 export function elapsed(startedAt: string, finishedAt: string | null | undefined, now: number): string {
   if (!startedAt) return "";

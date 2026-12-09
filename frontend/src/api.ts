@@ -127,7 +127,13 @@ export interface RunTaskResult {
 
 export interface QueueStatusView {
   ok: boolean;
+  /** RQ-registered workers (-1 = the count could not be read). */
   workers?: number;
+  /** Workers publishing a fresh readiness heartbeat (null = unknown). */
+  workers_ready?: number | null;
+  workers_registered?: number | null;
+  workers_stale?: number | null;
+  worker_heartbeat?: boolean;
   count?: number;
   db_queued?: number;
   db_queued_stale?: number;

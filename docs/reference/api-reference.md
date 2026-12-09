@@ -346,10 +346,44 @@ Redis host, so the dashboard can report "worker offline" truthfully instead of
 showing an admin-only 403 as an outage:
 
 ```json
-{"ok": true, "workers": 1, "count": 0, "db_queued": 0, "db_queued_stale": 0}
+{"ok": true, "workers": 1, "workers_ready": 1, "workers_registered": 1,
+ "workers_stale": 0, "worker_heartbeat": true,
+ "count": 0, "db_queued": 0, "db_queued_stale": 0}
 ```
 
+`workers_ready` is the number of worker processes publishing a fresh readiness
+heartbeat (`WORKER_HEARTBEAT_TTL_S`, default 60s). A worker that is still in the
+RQ registry but stopped beating reads as not ready. `null` means the count could
+not be read — it must never be shown as `0`.
+
 `ok: false` with an error string when Redis is unreachable.
+
+### `GET /api/tasks/{id}/queue-diagnostics`
+
+Auth (task owner). Read-only explanation of one task's automatic execution
+path: the task's queue lifecycle (`queued_at`, `queue_wait_s`, `queue_attempts`,
+`queue_stuck`), its deterministic RQ job state, the worker readiness count, the
+webhook delivery that created it, and its recent queue events.
+
+```json
+{"ok": true,
+ "task": {"id": 82, "status": "QUEUED", "queue_job_id": "fixhub-task-82",
+          "queue_wait_s": 940, "queue_attempts": 0, "queue_stuck": false},
+ "job": {"job_id": "fixhub-task-82", "found": true, "status": "queued",
+         "live": true, "expired": false, "queue_position": 1},
+ "queue": {"ok": true, "workers_ready": 0, "count": 1},
+ "webhook": [{"delivery_id": "…", "enqueued": 1, "queue_error": ""}],
+ "verdict": "stuck: the job is queued but no worker is reporting ready"}
+```
+
+IDs, states, timestamps and recorded reasons only: no tokens, secrets, prompts,
+reasoning or file contents. `404` for a task the caller does not own.
+
+For a hosted instance the same data is available without the API:
+
+```bash
+docker compose exec api python -m app.tasks.diagnose 82   # read-only
+```
 
 ## IDE (task-workspace scoped)
 

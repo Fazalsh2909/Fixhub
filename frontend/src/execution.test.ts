@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { queueWaitSeconds } from "./execution";
 import { buildActivityFeed, type Activity } from "./activity";
 import {
   activeAgent,
@@ -14,6 +15,33 @@ import type {
   TaskEvent,
   TaskSummary,
 } from "./types";
+
+describe("queueWaitSeconds", () => {
+  it("runs the clock while the task is still queued", () => {
+    const now = Date.parse("2026-12-09T10:05:00Z");
+    expect(
+      queueWaitSeconds({ status: "QUEUED", queued_at: "2026-12-09 10:00:00+00:00" }, now),
+    ).toBe(300);
+  });
+
+  it("freezes the wait at claim time once a worker claimed the task", () => {
+    expect(
+      queueWaitSeconds(
+        {
+          status: "RUNNING",
+          queued_at: "2026-12-09 10:00:00+00:00",
+          claimed_at: "2026-12-09 10:01:30+00:00",
+        },
+        0,
+      ),
+    ).toBe(90);
+  });
+
+  it("uses the recorded wait and never invents one", () => {
+    expect(queueWaitSeconds({ status: "COMPLETED", queue_wait_s: 42 }, 0)).toBe(42);
+    expect(queueWaitSeconds({ status: "COMPLETED" }, 0)).toBeNull();
+  });
+});
 
 let nextEventId = 1;
 

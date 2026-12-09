@@ -316,11 +316,19 @@ def _sweep_stale_running_tasks() -> None:
                 )
                 .all()
             )
+            rescued: list[int] = []
+            from app.tasks import lifecycle as _lifecycle
+
             for t in expired:
                 t.status = "QUEUED"
                 t.claimed_by = ""
+                t.claimed_at = None
                 t.lease_expires_at = None
                 t.error = "lease expired (worker lost); re-queued for reclaim"[:1000]
+                # A crash must not inherit the old backoff: the queue clock and
+                # the attempt budget restart with this re-queue.
+                _lifecycle.mark_entered_queue(t, at=now)
+                t.queue_attempts = 0
                 db.add(
                     TaskEvent(
                         task_id=t.id,
@@ -328,6 +336,7 @@ def _sweep_stale_running_tasks() -> None:
                         data_json='{"reason": "lease_expired"}',
                     )
                 )
+                rescued.append(t.id)
             cutoff = now - timedelta(seconds=settings.JOB_TIMEOUT_S + 600)
             legacy = (
                 db.query(Task)
@@ -358,6 +367,17 @@ def _sweep_stale_running_tasks() -> None:
             db.commit()
         finally:
             db.close()
+        # Autonomy: put reclaimed rows back on the queue immediately. The
+        # reconciler would do it on its next tick, but a crash recovery that
+        # waits minutes is the difference between "automatic" and "eventually".
+        if rescued:
+            from app.tasks import queue as _queue
+
+            for _task_id in rescued:
+                try:
+                    _queue.enqueue_for_task(_task_id)
+                except Exception:
+                    pass
     except Exception:
         pass
     # Durable webhook inbox: re-apply deliveries stuck in `received` (a crash
@@ -1190,6 +1210,23 @@ def task_detail(
     return out
 
 
+@app.get("/api/tasks/{task_id}/queue-diagnostics")
+def task_queue_diagnostics(
+    task_id: int, user: User = Depends(get_current_user), db: Session = Depends(_db)
+) -> dict:
+    """Read-only answer to "why is this task (not) running?".
+
+    Correlates the task id with its deterministic RQ job id, that job's real
+    state, the worker readiness count, its webhook delivery and its queue
+    lifecycle events. Ownership is enforced first, and the payload never
+    contains tokens, secrets, prompts, reasoning or source files.
+    """
+    require_owned_task(task_id, user, db)
+    from app.tasks import diagnose as _diagnose
+
+    return _diagnose.collect(task_id)
+
+
 @app.post("/api/tasks/{task_id}/run")
 def rerun_task(
     task_id: int,
@@ -1244,6 +1281,8 @@ def rerun_task(
         ok, reason = _install.task_github_authorization(db, row, user)
         if not ok:
             return _github_authorization_required(reason)
+        from app.db.database import utcnow as _utcnow
+
         fields: dict = {
             "error": "",
             "claimed_by": "",
@@ -1251,6 +1290,13 @@ def rerun_task(
             "lease_expires_at": None,
             "run_origin": "user",
             "run_actor_id": user.id,
+            # A browser run starts a fresh queue clock and a fresh automatic
+            # recovery budget (the previous attempts were refused for a reason
+            # the user may just have fixed).
+            "queued_at": _utcnow(),
+            "queue_attempt_at": None,
+            "queue_attempts": 0,
+            "queue_stuck_at": None,
         }
         # Re-take the active identity in the SAME update (a crash between two
         # commits would otherwise leave a terminal row holding the key).
@@ -1309,6 +1355,13 @@ def rerun_task(
             return _github_authorization_required(reason)
         row.run_origin = "user"
         row.run_actor_id = user.id
+        if status == "QUEUED":
+            from app.db.database import utcnow as _utcnow
+            from app.tasks import lifecycle as _lifecycle
+
+            if row.queued_at is None:
+                _lifecycle.mark_entered_queue(row, at=_utcnow())
+            _lifecycle.reset_attempts(row, at=_utcnow())
         db.commit()
     if sync:
         from app.tasks.service import run_task_inline
@@ -1371,6 +1424,11 @@ def queue_status(user: User = Depends(get_current_user)) -> dict:
         "count": health.get("count"),
         "db_queued": health.get("db_queued"),
         "db_queued_stale": health.get("db_queued_stale"),
+        # Truthful availability: a registered-but-dead worker is not ready.
+        "workers_ready": health.get("workers_ready"),
+        "workers_registered": health.get("workers_registered"),
+        "workers_stale": health.get("workers_stale"),
+        "worker_heartbeat": health.get("worker_heartbeat"),
     }
 
 
@@ -1579,6 +1637,8 @@ def cron_ci_watch(request: Request, user: User = Depends(require_admin)) -> dict
 
 
 def _task_summary(t: Task) -> dict:
+    from app.tasks import lifecycle as _lifecycle
+
     return {
         "id": t.id,
         "repository": t.repository,
@@ -1592,6 +1652,14 @@ def _task_summary(t: Task) -> dict:
         "pr_number": t.pr_number,
         "pr_url": t.pr_url,
         "error": t.error,
+        # Queue lifecycle: wait time is separate from task age, and a stuck
+        # queue is a recorded fact (queue_stuck) with its own attempt count.
+        "queued_at": str(t.queued_at) if getattr(t, "queued_at", None) else "",
+        "queue_wait_s": _lifecycle.wait_s(t),
+        "queue_attempts": int(getattr(t, "queue_attempts", 0) or 0),
+        "queue_stuck": _lifecycle.stuck(t),
+        "claimed_at": str(t.claimed_at) if getattr(t, "claimed_at", None) else "",
+        "queue_job_id": t.queue_job_id or "",
         "created_at": str(t.created_at),
         "updated_at": str(t.updated_at),
     }

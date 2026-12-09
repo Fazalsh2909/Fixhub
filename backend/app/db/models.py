@@ -145,6 +145,21 @@ class Task(Base):
         DateTime(timezone=True), nullable=True
     )
     queue_job_id: Mapped[str] = mapped_column(String(128), default="")
+    # Queue lifecycle: when the row entered QUEUED (reset on every re-queue),
+    # the last enqueue attempt, failed attempts since the last accepted
+    # enqueue, and when automatic recovery last reported no progress.
+    queued_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    queue_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    queue_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
+    queue_stuck_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )

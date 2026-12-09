@@ -5,15 +5,30 @@ Phase 4: Redis is required infrastructure in production. enqueue_*() returns
 silently execute inline. Job IDs are deterministic per task so duplicate
 delivery collapses to a single queued job instead of N executions.
 Never raises.
+
+Autonomy (queue reliability): a job that sits in a live registry past its own
+timeout is NOT live. RQ only moves an abandoned `started` job out of the
+registry when a scheduler runs, so a SIGKILLed worker used to leave a zombie
+job id that every probe read as "already queued" — the task row was reclaimed
+to QUEUED but no worker could ever pick it up again. `job_state()` reports that
+case, and both the dedupe path and the reconciler act on it.
 """
 
 from __future__ import annotations
 
 import os
 import socket
+import time
 from typing import Any
 
 from app.config import settings
+
+#: RQ job states that still own an execution slot.
+_PENDING_JOB_STATES = frozenset({"queued", "started", "deferred", "scheduled"})
+
+#: One short-lived key per live worker process. The value is the epoch second
+#: of its last beat; the TTL removes the key when the process dies.
+HEARTBEAT_PREFIX = "fixhub:worker:ready:"
 
 
 def worker_identity() -> str:
@@ -41,9 +56,6 @@ def run_repair_job(task_id: int) -> dict:
     return _svc.run_task_inline(task_id, repair=True, worker_id=worker_identity())
 
 
-_LIVE_JOB_STATES = {"queued", "started", "deferred", "scheduled"}
-
-
 def is_repair_round(task) -> bool:
     """True when a QUEUED row is a CI repair round, not an initial run.
 
@@ -69,6 +81,100 @@ def job_id_for_task(task) -> str:
     if is_repair_round(task):
         return f"fixhub-repair-{task.id}-{int(task.ci_attempt_count or 0)}"
     return f"fixhub-task-{task.id}"
+
+
+def _aware(value):
+    """UTC-aware copy of a datetime. SQLite returns naive UTC values."""
+    from datetime import timezone
+
+    if value is None:
+        return None
+    if getattr(value, "tzinfo", None) is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _registry_for(q, status: str):
+    return {
+        "started": q.started_job_registry,
+        "scheduled": q.scheduled_job_registry,
+        "deferred": q.deferred_job_registry,
+    }[status]
+
+
+def job_expired(q, job, status: str) -> bool:
+    """True when a registry entry is past its own timeout.
+
+    A `started` job whose worker died keeps its registry score until a
+    scheduler cleans it. Nothing requeues the task after that, so this is the
+    difference between "waiting for a worker" and "nobody will ever run it".
+    """
+    if status not in {"started", "scheduled", "deferred"}:
+        return False
+    try:
+        expires = _registry_for(q, status).get_expiration_time(job)
+    except Exception:
+        # Unknown registry support (fake queue, older client): never claim
+        # expiry we cannot prove.
+        return False
+    expires = _aware(expires)
+    if expires is None:
+        return False
+    from app.db.database import utcnow
+
+    try:
+        return expires <= utcnow()
+    except (TypeError, ValueError):
+        return False
+
+
+def job_state(q, job_id: str) -> dict[str, Any]:
+    """Facts about one job id. Never raises.
+
+    `live` is True when the job will still be executed, False when it is gone
+    or abandoned, and None when the state could not be read (callers must not
+    act on an unknown state — that is how double execution starts).
+    """
+    try:
+        job = q.fetch_job(job_id)
+    except Exception:
+        return {"job_id": job_id, "found": None, "status": "unknown", "live": None}
+    if job is None:
+        return {"job_id": job_id, "found": False, "status": "missing", "live": False}
+    getter = getattr(job, "get_status", None)
+    if getter is None:
+        # Legacy/fake job object: preserve the historical duplicate contract.
+        return {
+            "job_id": job_id,
+            "found": True,
+            "status": "unknown",
+            "live": True,
+            "legacy": True,
+        }
+    try:
+        status = str(getter(refresh=True) or "").lower()
+    except Exception:
+        return {"job_id": job_id, "found": True, "status": "unknown", "live": None}
+    expired = job_expired(q, job, status)
+    return {
+        "job_id": job_id,
+        "found": True,
+        "status": status,
+        "expired": expired,
+        "live": (status in _PENDING_JOB_STATES) and not expired,
+    }
+
+
+def _drop_job(q, job_id: str) -> bool:
+    """Delete a job id so the canonical id can be enqueued again."""
+    try:
+        job = q.fetch_job(job_id)
+        if job is None:
+            return True
+        job.delete()
+        return True
+    except Exception:
+        return False
 
 
 def enqueue_for_task(task_id: int) -> dict[str, Any]:
@@ -153,38 +259,30 @@ def _enqueue_deduped(q, fn, task_id: int, job_id: str, **kwargs) -> dict[str, An
     task collapses to the already-queued job instead of a second execution.
     The DB claim remains the final arbiter against true races.
 
-    A FINISHED/FAILED job keeps its id for `result_ttl` (24h). Treating that
-    leftover as a live duplicate made an explicit retry silently do nothing,
-    so terminal leftovers are deleted and the id reused.
+    Only a job that will really be executed counts as a duplicate:
+    - a FINISHED/FAILED/CANCELED leftover is deleted and the id reused (it
+      made an explicit retry silently do nothing);
+    - a `started`/`scheduled`/`deferred` entry past its own timeout is an
+      abandoned job (dead worker, no scheduler), so it is deleted too;
+    - an unreadable state fails clear instead of guessing.
     """
-    try:
-        existing = q.fetch_job(job_id)
-    except Exception:
-        existing = None
-    if existing is not None:
-        getter = getattr(existing, "get_status", None)
-        if getter is None:
-            # Legacy/fake job object: preserve the old duplicate contract.
-            return {"enqueued": True, "job_id": existing.id, "duplicate": True}
-        try:
-            status = str(getter(refresh=True) or "").lower()
-        except Exception:
-            # Unknown queue state: never risk double execution; fail clear.
-            return {
-                "enqueued": False,
-                "error": "queue job state unavailable; retry",
-                "job_id": job_id,
-            }
-        if status in _LIVE_JOB_STATES:
-            return {"enqueued": True, "job_id": existing.id, "duplicate": True}
-        try:
-            existing.delete()
-        except Exception as exc:
-            return {
-                "enqueued": False,
-                "error": f"stale queue job could not be replaced: {exc}"[:300],
-                "job_id": job_id,
-            }
+    state = job_state(q, job_id)
+    if state.get("legacy"):
+        return {"enqueued": True, "job_id": job_id, "duplicate": True}
+    if state.get("live") is True:
+        return {"enqueued": True, "job_id": job_id, "duplicate": True}
+    if state.get("live") is None:
+        return {
+            "enqueued": False,
+            "error": "queue job state unavailable; retry",
+            "job_id": job_id,
+        }
+    if state.get("found") and not _drop_job(q, job_id):
+        return {
+            "enqueued": False,
+            "error": "stale queue job could not be replaced; retry",
+            "job_id": job_id,
+        }
     try:
         job = q.enqueue(fn, task_id, job_id=job_id, **kwargs)
         return {"enqueued": True, "job_id": job.id}
@@ -195,7 +293,7 @@ def _enqueue_deduped(q, fn, task_id: int, job_id: str, **kwargs) -> dict[str, An
         except Exception:
             winner = None
         if winner is not None:
-            return {"enqueued": True, "job_id": winner.id, "duplicate": True}
+            return {"enqueued": True, "job_id": job_id, "duplicate": True}
         return {"enqueued": False, "error": str(exc)[:300]}
 
 
@@ -352,13 +450,61 @@ def enqueue_task(
     )
 
 
+def worker_ready_key(identity: str) -> str:
+    return f"{HEARTBEAT_PREFIX}{identity}"
+
+
+def record_worker_heartbeat(identity: str) -> bool:
+    """Publish this worker's readiness. The TTL deletes it if it dies."""
+    conn = _redis_connection()
+    if conn is None:
+        return False
+    try:
+        ttl = max(15, int(getattr(settings, "WORKER_HEARTBEAT_TTL_S", 60) or 60))
+        conn.set(worker_ready_key(identity), str(int(time.time())), ex=ttl)
+        return True
+    except Exception:
+        return False
+
+
+def clear_worker_heartbeat(identity: str) -> None:
+    conn = _redis_connection()
+    if conn is None:
+        return
+    try:
+        conn.delete(worker_ready_key(identity))
+    except Exception:
+        pass
+
+
+def worker_readiness() -> dict[str, Any]:
+    """How many worker processes are really alive and consuming jobs.
+
+    `ready` is measured from heartbeats only: a registered-but-dead RQ worker
+    (SIGKILL, container replaced) must not read as available. `known` is False
+    when Redis cannot be read, so callers show "unknown" instead of "none".
+    """
+    conn = _redis_connection()
+    if conn is None:
+        return {"known": False, "ready": None, "error": "redis unavailable"}
+    try:
+        count = 0
+        for _key in conn.scan_iter(match=f"{HEARTBEAT_PREFIX}*", count=100):
+            count += 1
+        return {"known": True, "ready": count}
+    except Exception as exc:
+        return {"known": False, "ready": None, "error": str(exc)[:200]}
+
+
 def queue_health() -> dict[str, Any]:
     """Health for GET /api/queue/health. Never raises.
 
-    `workers` is the number of live RQ workers attached to this queue (0 = the
-    API can enqueue but nothing will ever run). `db_queued` is the number of
-    tasks waiting in QUEUED; `db_queued_stale` those older than the reconciler
-    grace window (should trend to 0 once the reconciler is running).
+    `workers` is the number of RQ-registered workers attached to this queue
+    (-1 = introspection failed). `workers_ready` is the number of processes
+    publishing a fresh readiness heartbeat: that is the count that decides
+    whether a queued job can actually start. `db_queued` is the number of tasks
+    waiting in QUEUED; `db_queued_stale` those whose current queue wait is
+    longer than the reconciler grace window.
     """
     q = get_queue()
     if q is None:
@@ -371,12 +517,22 @@ def queue_health() -> dict[str, Any]:
             workers = int(Worker.count(queue=q))
         except Exception:
             workers = -1
+        readiness = worker_readiness()
+        ready = readiness.get("ready") if readiness.get("known") else None
         db_queued, stale = _db_queued_counts()
         return {
             "ok": True,
             "queue": settings.QUEUE_NAME,
             "count": len(q),
             "workers": workers,
+            "workers_registered": workers if workers >= 0 else None,
+            "workers_ready": ready,
+            "workers_stale": (
+                max(0, workers - int(ready))
+                if ready is not None and workers >= 0
+                else None
+            ),
+            "worker_heartbeat": bool(readiness.get("known")),
             "db_queued": db_queued,
             "db_queued_stale": stale,
             "redis_url": settings.REDIS_URL.split("@")[-1],
@@ -386,20 +542,23 @@ def queue_health() -> dict[str, Any]:
 
 
 def _db_queued_counts(stale_after_s: int = 60) -> tuple[int, int]:
-    """(QUEUED tasks, QUEUED older than the reconciler grace window)."""
+    """(QUEUED tasks, QUEUED whose CURRENT wait exceeds the grace window)."""
     try:
         from datetime import timedelta
+
+        from sqlalchemy import func
 
         from app.db.database import SessionLocal, utcnow
         from app.db.models import Task
 
         s = SessionLocal()
         try:
+            waiting = func.coalesce(Task.queued_at, Task.created_at)
             total = s.query(Task).filter(Task.status == "QUEUED").count()
             cutoff = utcnow() - timedelta(seconds=stale_after_s)
             stale = (
                 s.query(Task)
-                .filter(Task.status == "QUEUED", Task.created_at < cutoff)
+                .filter(Task.status == "QUEUED", waiting < cutoff)
                 .count()
             )
             return int(total), int(stale)

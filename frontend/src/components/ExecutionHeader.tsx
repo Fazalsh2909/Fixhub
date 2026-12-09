@@ -1,5 +1,10 @@
-import { ArrowUpRight, CircleDot, GitBranch, LoaderCircle, Radio } from "lucide-react";
-import { elapsed, type AgentExecution, type ExecutionModel } from "../execution";
+import { AlertTriangle, ArrowUpRight, CircleDot, GitBranch, LoaderCircle, Radio } from "lucide-react";
+import {
+  elapsed,
+  queueWaitSeconds,
+  type AgentExecution,
+  type ExecutionModel,
+} from "../execution";
 import { TaskStatus } from "./ui";
 import type { TaskSummary } from "../types";
 
@@ -19,6 +24,15 @@ function triggerLabel(task: TaskSummary): string {
   return task.trigger_type ? task.trigger_type.replace(/_/g, " ") : "Manual";
 }
 
+/** Short duration label for the queue wait (a recorded number of seconds). */
+function waitLabel(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
 export default function ExecutionHeader({
   task,
   model,
@@ -28,13 +42,15 @@ export default function ExecutionHeader({
   stale,
   now,
 }: Props) {
+  const status = (task.status || "").toUpperCase();
   const started = model.orchestrator?.startedAt || task.created_at || "";
   const finished =
     model.orchestrator?.finishedAt ||
-    (["COMPLETED", "FAILED", "CANCELLED"].includes((task.status || "").toUpperCase())
-      ? task.updated_at || ""
-      : "");
+    (["COMPLETED", "FAILED", "CANCELLED"].includes(status) ? task.updated_at || "" : "");
   const duration = elapsed(started, finished, now);
+  // Queue wait is its own clock: time waiting for a worker, not task age.
+  const queueWait = queueWaitSeconds(task, now);
+  const stuck = Boolean(task.queue_stuck) && status === "QUEUED";
 
   return (
     <header className="exec-header" aria-label="Task execution header">
@@ -77,6 +93,12 @@ export default function ExecutionHeader({
             <span>{model.waiting}</span>
           </div>
         )}
+        {queueWait != null && (
+          <div className="exec-queue" data-testid="execution-queue-wait">
+            <span className="exec-stage-label">Queue wait</span>
+            <code>{waitLabel(queueWait)}</code>
+          </div>
+        )}
         {duration && (
           <div className="exec-duration" data-testid="execution-duration">
             <span className="exec-stage-label">Elapsed</span>
@@ -102,6 +124,16 @@ export default function ExecutionHeader({
           </a>
         )}
       </div>
+      {stuck && (
+        <div className="exec-queue-stuck" role="status" data-testid="queue-stuck">
+          <AlertTriangle size={13} aria-hidden="true" />
+          <span>
+            {task.error
+              ? task.error
+              : "This task is still queued. FixHub keeps retrying it automatically."}
+          </span>
+        </div>
+      )}
     </header>
   );
 }

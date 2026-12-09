@@ -41,6 +41,17 @@ export interface TaskSummary {
   pr_number: number | null;
   pr_url: string;
   error: string;
+  /** When the task entered QUEUED (reset on every re-queue). */
+  queued_at?: string;
+  /** Seconds this task waited for a worker, separate from the task age. */
+  queue_wait_s?: number | null;
+  /** Failed automatic enqueue attempts since the last accepted enqueue. */
+  queue_attempts?: number;
+  /** FixHub recorded that automatic recovery cannot make progress right now. */
+  queue_stuck?: boolean;
+  /** When a worker claimed the task (empty until then). */
+  claimed_at?: string;
+  queue_job_id?: string;
   created_at?: string;
   updated_at?: string;
 }

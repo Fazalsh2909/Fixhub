@@ -478,11 +478,22 @@ def _start_task(db: Session, task_id: int) -> dict:
         except Exception as exc:  # defensive: enqueue_task promises never to raise
             out = {"enqueued": False, "error": str(exc)[:200]}
     try:
+        from app.tasks import lifecycle as _lifecycle
+    except Exception:  # pragma: no cover - import guard only
+        _lifecycle = None
+    try:
         task = db.query(Task).filter(Task.id == task_id).first()
+        if task is not None and _lifecycle is not None:
+            # Start the queue-wait clock: a created task that waits must show
+            # its wait time, not its age since creation.
+            if getattr(task, "queued_at", None) is None:
+                _lifecycle.mark_entered_queue(task)
         if out.get("enqueued"):
             if task is not None:
                 task.queue_job_id = str(out.get("job_id") or "")[:128]
                 task.error = ""
+                if _lifecycle is not None:
+                    _lifecycle.mark_attempt(task, ok=True)
             _event(
                 db,
                 task_id,
@@ -498,6 +509,10 @@ def _start_task(db: Session, task_id: int) -> dict:
             else:
                 if task is not None:
                     task.error = f"not started: {err}"[:1000]
+                    if _lifecycle is not None:
+                        # Count the failed attempt so automatic retries back
+                        # off instead of hammering Redis every tick.
+                        _lifecycle.mark_attempt(task, ok=False)
                 _event(db, task_id, "QUEUE_FAILED", {"error": err[:300]})
         db.commit()
     except Exception:

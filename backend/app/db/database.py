@@ -82,6 +82,11 @@ _SCHEMA_PATCHES = {
         ("claimed_at", "TIMESTAMP"),
         ("lease_expires_at", "TIMESTAMP"),
         ("queue_job_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+        # 0014: queue lifecycle (wait clock, attempt backoff, stuck report).
+        ("queued_at", "TIMESTAMP"),
+        ("queue_attempt_at", "TIMESTAMP"),
+        ("queue_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("queue_stuck_at", "TIMESTAMP"),
         # Phase 6: one task per external event (CI dedupe). The unique index is
         # created below; a bare column is safe because existing rows are NULL.
         ("dedupe_key", "VARCHAR(512)"),
