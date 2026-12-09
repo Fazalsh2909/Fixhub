@@ -502,7 +502,7 @@ describe("Task list refresh", () => {
     expect(
       await screen.findByText("ci · acme/demo", {}, { timeout: 10_000 }),
     ).not.toBeNull();
-    expect(screen.getAllByText("QUEUED").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Queued/).length).toBeGreaterThan(0);
   }, 15_000);
 
   it("reports a failed task refresh instead of showing a stale empty list", async () => {

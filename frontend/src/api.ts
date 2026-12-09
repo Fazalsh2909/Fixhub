@@ -118,6 +118,22 @@ export interface ConnectedRepository {
   connected: boolean;
 }
 
+export interface RunTaskResult {
+  task_id: number;
+  queued?: boolean;
+  job_id?: string;
+  error?: string;
+}
+
+export interface QueueStatusView {
+  ok: boolean;
+  workers?: number;
+  count?: number;
+  db_queued?: number;
+  db_queued_stale?: number;
+  error?: string;
+}
+
 export const api = {
   // Auth
   signup: (email: string, password: string, display_name = "") =>
@@ -147,12 +163,12 @@ export const api = {
     F(`/api/github/file?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}&ref=${encodeURIComponent(ref)}`).then(j),
   publishedDiff: (id: number) => F(`/api/tasks/${id}/published-diff`).then(j),
   tasks: () => F("/api/tasks").then(j),
-  runTask: (id: number, sync = false) => F(`/api/tasks/${id}/run${sync ? "?sync=true" : ""}`, { method: "POST" }).then(j),
+  runTask: (id: number): Promise<RunTaskResult> => F(`/api/tasks/${id}/run`, { method: "POST" }).then(j),
   cancelTask: (id: number) => F(`/api/tasks/${id}/cancel`, { method: "POST" }).then(j),
   fromIssue: (repository: string, issue_number: number) =>
     postJSON("/api/tasks/from-issue", { repository, issue_number }),
   // Non-secret queue state; /api/queue/health stays admin-only.
-  queueHealth: () => F("/api/queue/status").then(j),
+  queueHealth: (): Promise<QueueStatusView> => F("/api/queue/status").then(j),
   // IDE
   files: (id: number, path = ".") => F(`/api/tasks/${id}/files?path=${encodeURIComponent(path)}`).then(j),
   readFile: (id: number, path: string) => F(`/api/tasks/${id}/file?path=${encodeURIComponent(path)}`).then(j),

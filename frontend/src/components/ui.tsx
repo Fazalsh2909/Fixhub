@@ -30,6 +30,7 @@ const TASK_STATUS_META: Record<string, { label: string; Icon: LucideIcon; tone: 
   FAILED: { label: "Failed", Icon: X, tone: "destructive" },
   BLOCKED: { label: "Blocked", Icon: TriangleAlert, tone: "warning" },
   CANCELLED: { label: "Cancelled", Icon: Ban, tone: "neutral" },
+  QUEUED: { label: "Queued", Icon: CircleDashed, tone: "neutral" },
   RUNNING: { label: "Running", Icon: LoaderCircle, tone: "info", spin: true },
   AWAITING_CI: { label: "Awaiting CI", Icon: Clock, tone: "info" },
   NEEDS_REVIEW: { label: "Needs review", Icon: Eye, tone: "warning" },

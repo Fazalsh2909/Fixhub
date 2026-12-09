@@ -3,14 +3,23 @@ import { api } from "../api";
 import type { TaskSummary, Verification } from "../types";
 import { Check, Circle } from "lucide-react";
 import { TaskStatus } from "./ui";
+import RunTaskButton from "./RunTaskButton";
 
 interface Props {
   task: TaskSummary | null;
   onChanged: () => void;
   onDiffRefresh: () => void;
+  reconnectHref?: string;
+  queue?: {
+    ok?: boolean;
+    workers?: number | null;
+    count?: number | null;
+    db_queued_stale?: number | null;
+    error?: string;
+  } | null;
 }
 
-export default function ReviewPanel({ task, onChanged, onDiffRefresh }: Props) {
+export default function ReviewPanel({ task, onChanged, onDiffRefresh, reconnectHref, queue }: Props) {
   const [ver, setVer] = useState<Verification | null>(null);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
@@ -43,20 +52,6 @@ export default function ReviewPanel({ task, onChanged, onDiffRefresh }: Props) {
     setBusy(false);
   };
 
-  const run = async (sync: boolean) => {
-    setBusy(true);
-    setMsg("");
-    try {
-      const r = await api.runTask(task.id, sync);
-      setMsg(r.queued ? `Queued job ${r.job_id}` : `Finished: ${r.result?.status || "?"}`);
-      onChanged();
-      onDiffRefresh();
-    } catch (e) {
-      setMsg(e instanceof Error ? e.message : "run failed");
-    }
-    setBusy(false);
-  };
-
   return (
     <div className="review">
       <div className="review-status">
@@ -77,15 +72,12 @@ export default function ReviewPanel({ task, onChanged, onDiffRefresh }: Props) {
         </ul>
       )}
       {task.error && <div className="err">{task.error.slice(0, 400)}</div>}
+      <div className="review-run">
+        <RunTaskButton task={task} onChanged={onChanged} reconnectHref={reconnectHref} queue={queue} />
+      </div>
       <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="PR title (optional override)" />
       <textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="PR body (optional override)" rows={3} />
       <div className="review-btns">
-        <button onClick={() => run(false)} disabled={busy}>
-          Enqueue run
-        </button>
-        <button onClick={() => run(true)} disabled={busy} title="Run inline (waits for agent)">
-          Run now
-        </button>
         <button onClick={approve} disabled={busy || !["NEEDS_REVIEW", "FAILED", "RUNNING"].includes(task.status)} title="Approve & Commit — publish pending changes">
           Approve & Commit
         </button>

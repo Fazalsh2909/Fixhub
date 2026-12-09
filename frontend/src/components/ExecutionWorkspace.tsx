@@ -3,6 +3,7 @@ import type { ExecutionModel } from "../execution";import type { TaskSummary } f
 import ExecutionHeader from "./ExecutionHeader";
 import AgentExecutionPanel from "./AgentExecutionPanel";
 import ExecutionTimeline from "./ExecutionTimeline";
+import QueueStatusPanel from "./QueueStatusPanel";
 
 interface Props {
   task: TaskSummary;
@@ -17,6 +18,18 @@ interface Props {
   onSelectAgentKey: (key: string) => void;
   onSelectAgentType: (agentType: string) => void;
   onRetry: () => void;
+  /** Refresh tasks/queue/orchestration after a run request. Optional for old callers. */
+  onTaskChanged?: () => void;
+  /** Recorded queue facts from GET /api/queue/status. Optional. */
+  queue?: {
+    ok?: boolean;
+    workers?: number | null;
+    count?: number | null;
+    db_queued?: number | null;
+    db_queued_stale?: number | null;
+    error?: string;
+  } | null;
+  onRefreshQueue?: () => void;
   onOpenPath?: (path: string) => void;
 }
 
@@ -36,6 +49,9 @@ export default function ExecutionWorkspace({
   onSelectAgentKey,
   onSelectAgentType,
   onRetry,
+  onTaskChanged,
+  queue,
+  onRefreshQueue,
   onOpenPath,
 }: Props) {
   const active = model.agents.find((agent) => agent.running) || null;
@@ -64,6 +80,9 @@ export default function ExecutionWorkspace({
         stale={stale}
         now={now}
       />
+      {queue != null && onRefreshQueue && (
+        <QueueStatusPanel queue={queue} onRefresh={onRefreshQueue} />
+      )}
       {error && (
         <div className="exec-error" role="alert">
           <span>{error}</span>

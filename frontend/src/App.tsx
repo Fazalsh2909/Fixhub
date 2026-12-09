@@ -50,6 +50,7 @@ import {
   type GithubNoticeState,
 } from "./components/GitHubConnection";
 import { Button, Card, IconButton, SectionLabel, Status, TaskStatus } from "./components/ui";
+import RunTaskButton from "./components/RunTaskButton";
 import { Reveal } from "./components/ScrollReveal";
 import {
   connectedCount,
@@ -437,6 +438,11 @@ export default function App() {
     setSelectedChange(null);
   }, [taskId]);
 
+  const refreshExecution = useCallback(() => {
+    void loadAll();
+    orchestrationState.refresh();
+  }, [loadAll, orchestrationState]);
+
   useEffect(() => {
     if (!user) return;
     const h = setInterval(loadAll, 8000);
@@ -688,6 +694,14 @@ export default function App() {
                       <span className="task-repo">{t.repository}</span>
                     </span>
                     <TaskStatus status={t.status} />
+                    <span
+                      className="task-item-action"
+                      role="presentation"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") e.stopPropagation(); }}
+                    >
+                      <RunTaskButton task={t} compact onChanged={refreshExecution} reconnectHref={oauthHref} queue={queue} />
+                    </span>
                   </Reveal>
                 ))}
                 {tasks.length === 0 && <div className="empty-state">No tasks yet.</div>}
@@ -834,6 +848,9 @@ export default function App() {
             </div>
             {task && <div className="branch-chip"><GitBranch size={14} /> <code>{task.branch || "branch pending"}</code></div>}
             <div className="toolbar-spacer" />
+            {task && (
+              <RunTaskButton task={task} onChanged={refreshExecution} reconnectHref={oauthHref} queue={queue} />
+            )}
             {task?.pr_url && <Button variant="outline" aria-label={`Open pull request #${task.pr_number} on GitHub`} onClick={() => window.open(task.pr_url!, "_blank")}>Open PR <ArrowUpRight size={14} /></Button>}
           </div>
           <div className="code-surface">
@@ -857,6 +874,9 @@ export default function App() {
                   if (found) setSelectedAgentKey(found.key);
                 }}
                 onRetry={orchestrationState.refresh}
+                onTaskChanged={refreshExecution}
+                queue={queue}
+                onRefreshQueue={loadAll}
                 onOpenPath={openFile}
               />
             ) : center === "execution" ? (
@@ -955,7 +975,7 @@ export default function App() {
                 </div>
                 <div className="agent-dock-body" role="tabpanel">
                   {dock === "review" ? (
-                    <ReviewPanel task={task} onChanged={loadAll} onDiffRefresh={() => setDiffKey((k) => k + 1)} />
+                    <ReviewPanel task={task} onChanged={loadAll} onDiffRefresh={() => setDiffKey((k) => k + 1)} reconnectHref={oauthHref} queue={queue} />
                   ) : (
                     <ChatPanel taskId={taskId} />
                   )}
