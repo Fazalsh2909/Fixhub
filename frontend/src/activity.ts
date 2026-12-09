@@ -34,6 +34,14 @@ export interface ActivityDetails {
   url?: string;
 }
 
+/** Who performed an activity. `null` when the event carries no agent (a
+ *  single-agent run, or an orchestrator-level lifecycle event). */
+export interface AgentRef {
+  type: string;
+  assignmentId: number | null;
+  runId: number | null;
+}
+
 export interface Activity {
   /** Stable identity: the first event id that produced this item. */
   key: string;
@@ -47,6 +55,7 @@ export interface Activity {
   tone: ActivityTone;
   at: string;
   details: ActivityDetails;
+  agent: AgentRef | null;
 }
 
 export interface CurrentActivity {
@@ -73,6 +82,19 @@ const TOOL_KINDS: Record<string, ActivityKind> = {
   ide_terminal: "command",
   stall: "error",
 };
+
+/** Agent attribution carried by agent-run events. Only real recorded ids are
+ *  returned; a payload without them gets no agent. */
+export function agentRefOf(payload: Record<string, unknown>): AgentRef | null {
+  const type = str(payload.agent_type).trim();
+  const assignment = payload.assignment_id;
+  const run = payload.run_id;
+  const assignmentId =
+    typeof assignment === "number" && Number.isFinite(assignment) ? assignment : null;
+  const runId = typeof run === "number" && Number.isFinite(run) ? run : null;
+  if (!type && assignmentId === null && runId === null) return null;
+  return { type, assignmentId, runId };
+}
 
 function str(value: unknown): string {
   if (typeof value === "string") return value;
@@ -263,6 +285,7 @@ export function formatToolActivity(
       output: str(payload.output) || undefined,
       step: stepOf(payload),
     },
+    agent: agentRefOf(payload),
   };
 }
 
@@ -276,6 +299,7 @@ function lifecycle(
     detail?: string;
     url?: string;
     args?: Record<string, string>;
+    agent?: AgentRef | null;
   } = {},
 ): Activity {
   return {
@@ -292,16 +316,36 @@ function lifecycle(
       args: opts.args || {},
       url: opts.url,
     },
+    agent: opts.agent || null,
   };
 }
 
-/** Lifecycle and non-tool events. Returns null only for deliberate noise
- *  (lease heartbeats), never for a meaningful state change. */
 export function formatLifecycleActivity(
   type: string,
   payload: Record<string, unknown>,
   event: TaskEvent,
 ): Activity | null {
+  const item = lifecycleActivity(type, payload, event);
+  if (!item) return null;
+  // A mirrored agent event keeps its own attribution in the payload.
+  const agent = agentRefOf(payload);
+  if (agent) item.agent = agent;
+  return item;
+}
+
+/** Lifecycle and non-tool events. Returns null only for deliberate noise
+ *  (lease heartbeats), never for a meaningful state change. */
+function lifecycleActivity(
+  type: string,
+  payload: Record<string, unknown>,
+  event: TaskEvent,
+): Activity | null {
+  // Agent events are mirrored as AGENT_<TYPE>; both spellings describe the
+  // same operation, so one switch handles them. But AGENT_FINISHED is a
+  // single-agent lifecycle event in its own right (its summary lives in the
+  // payload), so the prefix is only stripped for multi-agent run events.
+  const base =
+    type.startsWith("AGENT_") && type !== "AGENT_FINISHED" ? type.slice(6) : type;
   const error = str(payload.error) || str(payload.reason);
   const summary = str(payload.summary) || str(payload.result);
   const pr = payload.pr;
@@ -309,7 +353,7 @@ export function formatLifecycleActivity(
     typeof pr === "number" ? `PR #${pr}` : typeof pr === "string" && pr ? pr : "";
   const prUrl = str(payload.url);
 
-  switch (type) {
+  switch (base) {
     case "LEASE_RENEWED":
       return null; // heartbeat, not user-visible progress
     case "TASK_CREATED":
@@ -438,6 +482,91 @@ export function formatLifecycleActivity(
         tone: "ok",
         detail: trim(summary, 240),
       });
+    case "RUN_STARTED":
+      return lifecycle(event, type, `${humanize(str(payload.agent_type) || "agent")} started`, {
+        detail: trim(str(payload.objective), 200),
+      });
+    case "RUN_FINISHED": {
+      const ok = (str(payload.status) || "").toUpperCase() === "COMPLETED";
+      const calls = payload.tool_calls;
+      return lifecycle(
+        event,
+        type,
+        `${humanize(str(payload.agent_type) || "agent")} ${ok ? "finished" : "ended " + str(payload.status).toLowerCase()}`,
+        {
+          tone: ok ? "ok" : str(payload.status).toUpperCase() === "PARTIAL" ? "warning" : "failed",
+          detail:
+            str(payload.error) ||
+            (typeof calls === "number" ? `${calls} tool calls` : ""),
+        },
+      );
+    }
+    case "PLAN_CREATED": {
+      const steps = Array.isArray(payload.steps) ? payload.steps : [];
+      return lifecycle(event, type, "Execution plan created", {
+        kind: "lifecycle",
+        detail: [
+          str(payload.kind) ? `Classified as ${str(payload.kind)}` : "",
+          typeof payload.version === "number" ? `plan v${payload.version}` : "",
+          `${steps.length} step${steps.length === 1 ? "" : "s"}`,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    case "ORCHESTRATOR_DECISION":
+      return lifecycle(event, type, `Orchestrator decision: ${humanize(str(payload.decision))}`, {
+        tone: str(payload.decision).toUpperCase() === "APPROVE" ? "ok" : "warning",
+        detail: trim(str(payload.reason), 240),
+      });
+    case "REVISION_ROUTED":
+      return lifecycle(event, type, "Revision routed to an agent", {
+        tone: "warning",
+        detail: [
+          str(payload.owner) || str(payload.actor),
+          trim(str(payload.reason), 160),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        kind: "review",
+      });
+    case "ESCALATED":
+      return lifecycle(event, type, "Escalated to a human", {
+        tone: "warning",
+        detail: trim(error || summary, 240),
+      });
+    case "ORCHESTRATION_RESUMED":
+      return lifecycle(event, type, "Execution resumed after an interruption", {
+        detail: str(payload.from),
+      });
+    case "PROMPT_FALLBACK":
+      return lifecycle(event, type, "Agent instructions unavailable — using defaults", {
+        tone: "warning",
+        detail: str(payload.doc),
+      });
+    case "VERIFICATION_PASSED":
+      return lifecycle(event, type, "Verification passed", {
+        tone: "ok",
+        detail: typeof payload.duration_ms === "number" ? formatDuration(payload.duration_ms) : "",
+      });
+    case "VERIFICATION_FAILED":
+      return lifecycle(event, type, "Verification failed", { tone: "failed", detail: error });
+    case "VERIFICATION_BLOCKED_PUBLICATION":
+      return lifecycle(event, type, "Publication blocked: verification did not pass", {
+        tone: "failed",
+      });
+    case "ASSIGNMENT_CANCELLED":
+      return lifecycle(event, type, "Assignment cancelled", {
+        tone: "warning",
+        detail: str(payload.agent_type),
+      });
+    case "ASSIGNMENT_RETRY_REQUESTED":
+      return lifecycle(event, type, "Assignment retry requested", {
+        tone: "warning",
+        detail: str(payload.reason),
+      });
+    case "ESCALATED_BY_USER":
+      return lifecycle(event, type, "Escalated by you", { tone: "warning" });
     default:
       return lifecycle(event, type, humanize(type) || "Task event");
   }
@@ -499,17 +628,23 @@ export function buildActivityFeed(events: TaskEvent[]): Activity[] {
 
   for (const event of ordered) {
     const payload = parsePayload(event.data);
-    if (event.type === "TOOL_CALL") {
+    // Mirrored agent events keep their AGENT_ prefix; strip it only to decide
+    // how to render, never to lose the original type in the details.
+    const base = event.type.startsWith("AGENT_") ? event.type.slice(6) : event.type;
+    if (base === "TOOL_CALL") {
       if (!str(payload.tool)) continue;
       const item = formatToolActivity(event.type, payload, event);
       items.push(item);
       const key = mergeKey(payload);
-      if (key) byMergeKey.set(key, item);
+      // Two agents can make an identical call; scope the merge key to the run
+      // so one agent's row never absorbs another agent's event.
+      if (key) byMergeKey.set(`${item.agent?.runId ?? ""}|${key}`, item);
       continue;
     }
-    if (event.type === "FILE_CHANGED" || event.type === "COMMAND_RUN") {
+    if (base === "FILE_CHANGED" || base === "COMMAND_RUN") {
+      const agentKey = `${agentRefOf(payload)?.runId ?? ""}`;
       const key = mergeKey(payload);
-      const existing = key ? byMergeKey.get(key) : undefined;
+      const existing = key ? byMergeKey.get(`${agentKey}|${key}`) : undefined;
       if (existing) {
         mergeEvent(existing, event.type, payload);
         existing.lastId = Math.max(existing.lastId, event.id);

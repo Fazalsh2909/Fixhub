@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, githubStartUrl, isApiError, type AuthUser, type GithubConfig } from "./api";
 import AuthView from "./components/AuthView";
 import LlmSettings from "./components/LlmSettings";
@@ -27,7 +27,22 @@ import {
 } from "lucide-react";
 import RepoExplorer from "./components/RepoExplorer";
 import ReviewPanel from "./components/ReviewPanel";
-import ActivityFeed from "./components/ActivityFeed";
+
+import ExecutionWorkspace from "./components/ExecutionWorkspace";
+import AgentInspector from "./components/AgentInspector";
+import {
+  ArtifactsView,
+  DeliveryView,
+  ReviewsView,
+  VerificationView,
+} from "./components/ExecutionEvidence";
+import { buildActivityFeed } from "./activity";
+import {
+  activeAgent,
+  buildExecutionModel,
+} from "./execution";
+import { useTaskEvents } from "./hooks/useTaskEvents";
+import { useOrchestration } from "./hooks/useOrchestration";
 import TaskExplorer from "./components/TaskExplorer";
 import {
   GithubConnectionCard,
@@ -47,10 +62,10 @@ import {
   type GithubState,
   type GithubStatus,
 } from "./github";
-import type { ChangeEntry, InstalledRepo, Issue, TaskSummary } from "./types";
+import type { ChangeEntry, ChangesInfo, InstalledRepo, Issue, TaskSummary, Verification } from "./types";
 import "./styles.css";
 
-type CenterTab = "code" | "diff";
+type CenterTab = "execution" | "code" | "diff" | "artifacts" | "reviews" | "verification" | "delivery";
 
 type NavView = "Overview" | "Tasks" | "Issues" | "Repositories" | "Settings";
 
@@ -171,7 +186,16 @@ export default function App() {
     db_queued_stale?: number;
     error?: string;
   }>({ ok: false });
-  const [center, setCenter] = useState<CenterTab>("code");
+  const [center, setCenter] = useState<CenterTab>("execution");
+  const [selectedAgentKey, setSelectedAgentKey] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    setSelectedAgentKey(null);
+  }, [taskId]);
   const [diffKey, setDiffKey] = useState(0);
   const [explorerKey, setExplorerKey] = useState(0);
   // A changed-file selection belongs to one task; it drives the central Diff tab.
@@ -194,6 +218,36 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
 
   const task = tasks.find((t) => t.id === taskId) || null;
+  const executionEvents = useTaskEvents(taskId, Boolean(task));
+  const orchestrationState = useOrchestration(taskId, task?.status, Boolean(task) && center === "execution");
+  const executionActivities = useMemo(() => buildActivityFeed(executionEvents.events), [executionEvents.events]);
+  const executionModel = useMemo(
+    () => buildExecutionModel(orchestrationState.view, executionActivities, task),
+    [orchestrationState.view, executionActivities, task],
+  );
+  const activeExecution = useMemo(() => activeAgent(executionModel), [executionModel]);
+  const selectedExecution =
+    executionModel.agents.find((agent) => agent.key === selectedAgentKey) ||
+    (executionModel.orchestrator?.key === selectedAgentKey ? executionModel.orchestrator : null) ||
+    null;
+  const executionTaskKey = task?.id ?? null;
+  useEffect(() => {
+    if (!executionTaskKey) return;
+    const running = executionModel.agents.filter((agent) => agent.running);
+    if (running.length === 1 && !selectedAgentKey) setSelectedAgentKey(running[0].key);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [executionTaskKey, activeExecution?.key]);
+  const [evidenceChanges, setEvidenceChanges] = useState<ChangesInfo | null>(null);
+  const [evidenceVerification, setEvidenceVerification] = useState<Verification | null>(null);
+  useEffect(() => {
+    setEvidenceChanges(null);
+    setEvidenceVerification(null);
+    if (!taskId) return;
+    let cancelled = false;
+    api.changes(taskId).then((value) => { if (!cancelled) setEvidenceChanges(value); }).catch(() => {});
+    api.verification(taskId).then((value) => { if (!cancelled) setEvidenceVerification(value); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [taskId]);
   const githubStatus = deriveGithubStatus(github);
   const accessibleRepos = repositoryCount(github.groups);
   const connectedRepos = connectedCount(github.groups);
@@ -769,16 +823,77 @@ export default function App() {
 
         <Reveal as="main" className="main-workspace" offset={0}>
           <div className="workspace-toolbar">
-            <div className="segmented">
-              <button className={center === "code" ? "active" : ""} onClick={() => setCenter("code")}>Code</button>
-              <button className={center === "diff" ? "active" : ""} onClick={() => { setSelectedChange(null); setCenter("diff"); }}>Diff <span className="shortcut">Proof</span></button>
+            <div className="segmented" role="tablist" aria-label="Task workspace">
+              <button role="tab" aria-selected={center === "execution"} className={center === "execution" ? "active" : ""} onClick={() => setCenter("execution")}>Execution</button>
+              <button role="tab" aria-selected={center === "artifacts"} className={center === "artifacts" ? "active" : ""} onClick={() => setCenter("artifacts")}>Artifacts</button>
+              <button role="tab" aria-selected={center === "reviews"} className={center === "reviews" ? "active" : ""} onClick={() => setCenter("reviews")}>Reviews</button>
+              <button role="tab" aria-selected={center === "verification"} className={center === "verification" ? "active" : ""} onClick={() => setCenter("verification")}>Verification</button>
+              <button role="tab" aria-selected={center === "code"} className={center === "code" ? "active" : ""} onClick={() => setCenter("code")}>Code</button>
+              <button role="tab" aria-selected={center === "diff"} className={center === "diff" ? "active" : ""} onClick={() => { setSelectedChange(null); setCenter("diff"); }}>Diff <span className="shortcut">Proof</span></button>
+              <button role="tab" aria-selected={center === "delivery"} className={center === "delivery" ? "active" : ""} onClick={() => setCenter("delivery")}>Delivery</button>
             </div>
             {task && <div className="branch-chip"><GitBranch size={14} /> <code>{task.branch || "branch pending"}</code></div>}
             <div className="toolbar-spacer" />
             {task?.pr_url && <Button variant="outline" aria-label={`Open pull request #${task.pr_number} on GitHub`} onClick={() => window.open(task.pr_url!, "_blank")}>Open PR <ArrowUpRight size={14} /></Button>}
           </div>
           <div className="code-surface">
-            {center === "code" ? <EditorTabs
+            {center === "execution" && task ? (
+              <ExecutionWorkspace
+                task={task}
+                activities={executionActivities}
+                model={executionModel}
+                selectedAgentKey={selectedAgentKey}
+                streaming={executionEvents.streaming}
+                updatedAt={orchestrationState.updatedAt}
+                stale={orchestrationState.stale}
+                error={orchestrationState.error}
+                now={now}
+                onSelectAgentKey={setSelectedAgentKey}
+                onSelectAgentType={(agentType) => {
+                  const found =
+                    (executionModel.orchestrator?.agentType === agentType ? executionModel.orchestrator : null) ||
+                    executionModel.agents.find((agent) => agent.agentType === agentType) ||
+                    null;
+                  if (found) setSelectedAgentKey(found.key);
+                }}
+                onRetry={orchestrationState.refresh}
+                onOpenPath={openFile}
+              />
+            ) : center === "execution" ? (
+              <div className="exec-empty-state">
+                <h2>Select a task to see its execution.</h2>
+                <p>Agents, the plan and the live trace appear here as recorded work happens.</p>
+              </div>
+            ) : center === "artifacts" ? (
+              task ? (
+                <ArtifactsView
+                  model={executionModel}
+                  changes={evidenceChanges}
+                  files={evidenceChanges?.changes.map((entry) => entry.path) || []}
+                  onOpenFile={openFile}
+                />
+              ) : (
+                <div className="exec-empty-state">Select a task to see its artifacts.</div>
+              )
+            ) : center === "reviews" ? (
+              task ? (
+                <ReviewsView model={executionModel} />
+              ) : (
+                <div className="exec-empty-state">Select a task to see its reviews.</div>
+              )
+            ) : center === "verification" ? (
+              task ? (
+                <VerificationView model={executionModel} verification={evidenceVerification} diff={null} />
+              ) : (
+                <div className="exec-empty-state">Select a task to see verification.</div>
+              )
+            ) : center === "delivery" ? (
+              task ? (
+                <DeliveryView task={task} model={executionModel} />
+              ) : (
+                <div className="exec-empty-state">Select a task to see GitHub delivery.</div>
+              )
+            ) : center === "code" ? <EditorTabs
               taskId={taskId}
               onSaved={() => {
                 setExplorerKey((k) => k + 1);
@@ -807,9 +922,14 @@ export default function App() {
                 <div className="issue-branch"><GitBranch size={13} /> {task.branch || "branch pending"}</div>
               </Card>
 
-              <Reveal className="activity-shell" delay={60}>
-                <ActivityFeed taskId={taskId} status={task.status} error={task.error} />
-              </Reveal>
+              <AgentInspector
+                agent={selectedExecution}
+                model={executionModel}
+                task={task}
+                now={now}
+                onClose={() => setSelectedAgentKey(null)}
+                onOpenPath={openFile}
+              />
 
               <div className="agent-dock">
                 <div className="segmented agent-dock-tabs" role="tablist" aria-label="Review and notes">

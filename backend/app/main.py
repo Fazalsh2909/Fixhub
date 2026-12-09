@@ -1586,6 +1586,7 @@ def _task_summary(t: Task) -> dict:
         "issue_number": t.issue_number,
         "issue_title": t.issue_title,
         "status": t.status,
+        "execution_mode": str(getattr(t, "execution_mode", "") or ""),
         "branch": t.branch,
         "commit_sha": t.commit_sha,
         "pr_number": t.pr_number,

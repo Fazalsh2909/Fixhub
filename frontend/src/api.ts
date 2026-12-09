@@ -1,4 +1,10 @@
-import type { ChangesInfo, FileDiffInfo, InstallationGroup } from "./types";
+import type {
+  AgentEvent,
+  ChangesInfo,
+  FileDiffInfo,
+  InstallationGroup,
+  OrchestrationView,
+} from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -177,6 +183,12 @@ export const api = {
       body: JSON.stringify({ title, body }),
     }).then(j),
   verification: (id: number) => F(`/api/tasks/${id}/verification`).then(j),
+  // Multi-agent execution view: plan, assignments, runs, reviews, verification.
+  orchestration: (id: number): Promise<OrchestrationView> =>
+    F(`/api/tasks/${id}/agents`).then(j),
+  agentEvents: (id: number, after = 0): Promise<{ events: AgentEvent[] }> =>
+    F(`/api/tasks/${id}/agents/events?after=${after}`).then(j),
+  reviews: (id: number) => F(`/api/tasks/${id}/agents/reviews`).then(j),
   eventSource: (id: number, after = 0) => new EventSource(`/api/tasks/${id}/chat/stream?after=${after}`),
   // Social auth
   googleLoginUrl: (nextPath = "/") => `/api/auth/google/start?next=${encodeURIComponent(nextPath)}`,

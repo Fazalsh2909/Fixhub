@@ -61,7 +61,25 @@ const TONE_ICONS: Record<ActivityTone, LucideIcon> = {
   info: CircleDot,
 };
 
-function ActivityRow({ activity, current, delay = 0 }: { activity: Activity; current: boolean; delay?: number }) {
+export interface ActivityRowProps {
+  activity: Activity;
+  current: boolean;
+  delay?: number;
+  /** Recorded agent type for this event, when the backend supplies one. */
+  agentLabel?: string;
+  onAgentSelect?: (agentType: string) => void;
+  /** Opens a file mentioned by the event in the existing code/diff views. */
+  onOpenPath?: (path: string) => void;
+}
+
+export function ActivityRow({
+  activity,
+  current,
+  delay = 0,
+  agentLabel,
+  onAgentSelect,
+  onOpenPath,
+}: ActivityRowProps) {
   const [open, setOpen] = useState(false);
   const Icon = KIND_ICONS[activity.kind] || CircleDot;
   const ToneIcon = TONE_ICONS[activity.tone] || CircleDot;
@@ -82,6 +100,16 @@ function ActivityRow({ activity, current, delay = 0 }: { activity: Activity; cur
       </span>
       <div className="activity-body">
         <div className="activity-line">
+          {agentLabel && (
+            <button
+              type="button"
+              className="activity-agent"
+              onClick={() => onAgentSelect?.(agentLabel)}
+              title={`Show ${agentLabel}`}
+            >
+              {agentLabel}
+            </button>
+          )}
           <span className="activity-title">{activity.title}</span>
           <span className="activity-state" aria-hidden="true">
             <ToneIcon size={12} className={activity.tone === "running" ? "spin" : undefined} />
@@ -93,6 +121,15 @@ function ActivityRow({ activity, current, delay = 0 }: { activity: Activity; cur
           )}
         </div>
         {activity.detail && <div className="activity-detail">{activity.detail}</div>}
+        {details.path && onOpenPath && (
+          <button
+            type="button"
+            className="activity-path-link"
+            onClick={() => onOpenPath(details.path!)}
+          >
+            Open {details.path}
+          </button>
+        )}
         <button
           type="button"
           className="activity-expand"

@@ -270,6 +270,7 @@ def run_assignment(
                 data={
                     "agent_type": spec.agent_type,
                     "run_id": run_id,
+                    "assignment_id": assignment_row.id,
                     "tool": ev.get("tool"),
                     "args": ev.get("args"),
                     "ok": bool(ev.get("ok")),
