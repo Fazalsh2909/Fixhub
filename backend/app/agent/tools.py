@@ -468,7 +468,7 @@ def _bash_single_quote(value: str) -> str:
     the standard '\'' sequence, so the script text can never break out of
     the heredoc driver and the host Python string stays a plain literal.
     """
-    return "'" + value.replace("'", "'\\''") + "'"
+    return "'" + value.replace("'", "'\''") + "'"
 
 
 def _build_execute_code_command(language: str, code: str) -> str:
