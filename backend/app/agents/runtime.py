@@ -263,7 +263,8 @@ def run_assignment(
         try:
             if ev.get("phase") == "completed" or ev.get("phase") is None:
                 if ev.get("phase") != "model_completed":
-                    tracker.note_tool_call(str(ev.get("tool") or ""))
+                    duration_s = (int(ev.get("duration_ms") or 0) / 1000.0) if ev.get("tool") == "execute_code" else 0.0
+                    tracker.note_tool_call(str(ev.get("tool") or ""), duration_s=duration_s)
                 tool_events.append(ev)
             events.emit(
                 db,
@@ -283,6 +284,10 @@ def run_assignment(
                     "step": ev.get("step"),
                     "exit_code": ev.get("exit_code"),
                     "duration_ms": ev.get("duration_ms"),
+                    "language": ev.get("language"),
+                    "cancelled": ev.get("cancelled"),
+                    "truncated": ev.get("truncated"),
+                    "timed_out": ev.get("timed_out"),
                     "output": ev.get("output"),
                     "output_preview": ev.get("output_preview"),
                     "stdout_preview": ev.get("stdout_preview"),
@@ -465,7 +470,10 @@ def run_assignment(
             "agent_type": spec.agent_type,
             "status": status,
             "stop_reason": report.stop_reason,
-            "model_calls": len(records),
+            "model_calls": int(getattr(result, "model_calls", 0) or 0) or len(records),
+            "model_time_s": float(getattr(result, "model_time_s", 0.0) or 0.0),
+            "time_to_first_patch_s": getattr(result, "time_to_first_patch_s", None),
+            "failed_tool_calls": int(getattr(result, "failed_tool_calls", 0) or 0),
             "tool_calls": int(getattr(result, "tool_calls", 0) or 0),
             "commands": len(commands),
             "patch": patch_meta.get("ref", ""),
@@ -517,9 +525,14 @@ def _sum_or_none(records: list[dict], key: str) -> int | None:
 def _command_evidence(tool_events: list[dict]) -> list[CommandEvidence]:
     out: list[CommandEvidence] = []
     for ev in tool_events or ():
-        if ev.get("tool") != "run_command":
+        if ev.get("tool") not in ("run_command", "execute_code"):
             continue
+        # `_summarise_args` never carries script bodies, so an
+        # `execute_code` event has no `command` arg. Use its language as the
+        # evidence label rather than persisting any script text.
         command = str((ev.get("args") or {}).get("command", "") or "").strip()
+        if not command and ev.get("tool") == "execute_code":
+            command = f"execute_code[{ev.get('language') or 'script'}]"
         if not command:
             continue
         out.append(

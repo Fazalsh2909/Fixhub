@@ -40,6 +40,15 @@ class LoopResult:
     # provider calls are made after the limit.
     usage_limited: bool = False
     usage_limit_reason: str = ""
+    # Measured performance metrics for benchmarking. All values come from
+    # real events/timers in this process; tokens stay None (unavailable)
+    # here and are read from provider usage records by the caller.
+    model_calls: int = 0
+    model_time_s: float = 0.0
+    execute_code_calls: int = 0
+    script_time_s: float = 0.0
+    failed_tool_calls: int = 0
+    time_to_first_patch_s: float | None = None
 
 
 @dataclass
@@ -156,17 +165,18 @@ def run_agent(
         {"role": "user", "content": first_text},
     ]
     # Multi-agent: an agent only sees the tools its registry entry declares.
-    if allowed_tools is None:
-        tool_schemas = _tools.TOOL_SCHEMAS
-    else:
-        allowed_set = {str(name) for name in allowed_tools}
-        tool_schemas = [
-            schema
-            for schema in _tools.TOOL_SCHEMAS
-            if schema["function"]["name"] in allowed_set
-        ]
+    # `execute_code` additionally requires BATCHED_EXECUTION_ENABLED=1; the
+    # flag is checked here (and again in tools.execute_code itself) so the
+    # schema can never appear while the feature is off.
+    tool_schemas = _tools.available_tool_schemas(allowed_tools)
     events: list[dict] = []
     tool_calls = 0
+    model_calls = 0
+    model_time_ms = 0
+    execute_code_calls = 0
+    script_time_ms = 0
+    failed_tool_calls = 0
+    first_patch_at: float | None = None
     diagnosis = _diagnosis_brief(ctx)
     started = time.monotonic()
     iterations = 0
@@ -191,6 +201,18 @@ def run_agent(
                 on_tool(ev)
             except Exception:
                 pass
+
+    def _metrics_snapshot() -> dict:
+        return {
+            "model_calls": int(model_calls),
+            "model_time_s": round(model_time_ms / 1000.0, 3),
+            "execute_code_calls": int(execute_code_calls),
+            "script_time_s": round(script_time_ms / 1000.0, 3),
+            "failed_tool_calls": int(failed_tool_calls),
+            "time_to_first_patch_s": (
+                round(first_patch_at - started, 3) if first_patch_at is not None else None
+            ),
+        }
 
     def _cancelled() -> bool:
         try:
@@ -224,6 +246,7 @@ def run_agent(
             tool_calls,
             events,
             lease_lost=True,
+            **_metrics_snapshot(),
         )
 
     iteration_limit = int(settings.LLM_MAX_ITERATIONS)
@@ -248,6 +271,7 @@ def run_agent(
                 tool_calls,
                 events,
                 cancelled=True,
+                **_metrics_snapshot(),
             )
         # Final hardening: verify lease ownership before every LLM request.
         if not _lease_ok():
@@ -284,6 +308,7 @@ def run_agent(
                     events,
                     usage_limited=True,
                     usage_limit_reason=_limit_reason,
+                    **_metrics_snapshot(),
                 )
         elapsed = time.monotonic() - started
         cap = settings.LLM_MAX_RUNTIME_S
@@ -298,6 +323,7 @@ def run_agent(
                 iterations,
                 tool_calls,
                 events,
+                **_metrics_snapshot(),
             )
         outbound = _window(messages, events, diagnosis)
         _model_started = time.monotonic()
@@ -316,6 +342,8 @@ def run_agent(
         )
         try:
             assistant = _llm.chat_completion(outbound, tools=tool_schemas)
+            model_calls += 1
+            model_time_ms += int((time.monotonic() - _model_started) * 1000)
         except Exception as exc:
             _emit(
                 {
@@ -379,6 +407,7 @@ def run_agent(
                 iterations,
                 tool_calls,
                 events,
+                **_metrics_snapshot(),
             )
         # execute tools
         messages.append(
@@ -417,6 +446,7 @@ def run_agent(
                     iterations,
                     tool_calls,
                     events,
+                    **_metrics_snapshot(),
                 )
             if _cancelled():
                 return LoopResult(
@@ -426,6 +456,7 @@ def run_agent(
                     tool_calls,
                     events,
                     cancelled=True,
+                    **_metrics_snapshot(),
                 )
             tool_calls += 1
             args = tc.arguments or {}
@@ -455,42 +486,52 @@ def run_agent(
                 governor.blocked_step(tc.name, args)
             else:
                 cached = governor.cached(tc.name, args)
-                result = (
+                _raw_result = (
                     cached
                     if cached is not None
-                    else _compact_tool_result(
-                        tc.name,
-                        (
-                            _execute(workspace, tc.name, args)
-                            if tool_policy is None
-                            else _execute(workspace, tc.name, args, tool_policy)
-                        ),
+                    else (
+                        _execute(workspace, tc.name, args)
+                        if tool_policy is None
+                        else _execute(workspace, tc.name, args, tool_policy)
                     )
                 )
-                meta = _parse_command_result(result) if tc.name == "run_command" else {}
+                result = _compact_tool_result(tc.name, _raw_result)
+                meta = {}
+                if tc.name in ("run_command", "execute_code"):
+                    # Parse the RAW result: compaction clips the middle and
+                    # can cut the exit_code/label block the parse needs.
+                    meta = _parse_command_result(_raw_result)
                 if meta:
-                    excerpt = _output_excerpt(
-                        result, command=str(args.get("command", ""))
+                    _script_body = (
+                        str(args.get("command", "")) if tc.name == "run_command"
+                        else str(args.get("code", ""))
+                    )
+                    excerpt = (
+                        ""
+                        if _command_reads_files(_script_body)
+                        else _output_excerpt(result, command=_script_body)
                     )
                     if excerpt:
                         meta["output"] = excerpt
-                    else:
-                        # Split previews keep stderr visible on its own. A
-                        # file-dump command (cat/head/...) still gets nothing:
-                        # that output IS file content and must not persist.
-                        if not _command_reads_files(str(args.get("command", ""))):
-                            _out, _err, _trunc = _obs.stdout_stderr_preview(result)
-                            if _out:
-                                meta["stdout_preview"] = _out
-                            if _err:
-                                meta["stderr_preview"] = _err
-                            if _trunc:
-                                meta["output_truncated"] = True
+                    elif not _command_reads_files(_script_body):
+                        # Bounded, redacted split previews. A script that
+                        # dumps files gets no preview at all, matching the
+                        # run_command rule that file content never persists.
+                        _out, _err, _trunc = _obs.stdout_stderr_preview(result)
+                        if _out:
+                            meta["stdout_preview"] = _out
+                        if _err:
+                            meta["stderr_preview"] = _err
+                        if _trunc:
+                            meta["output_truncated"] = True
                 elif tc.name != "run_command":
                     # Bounded, redacted output preview for every other tool
                     # (search hits, listings, git output, write results).
                     # read_file/git_diff are reduced inside output_preview
                     # so file bodies and full diffs never enter an event.
+                    # execute_code lands here only when it did not produce a
+                    # parseable command block (ERROR/timeout rendering), which
+                    # is still bounded and redacted.
                     _preview, _trunc = _obs.output_preview(result, name=tc.name)
                     if _preview:
                         meta["output_preview"] = _preview
@@ -514,7 +555,7 @@ def run_agent(
                     p = str(args.get("path", ""))
                     if p and p not in state.changed_files:
                         state.changed_files.append(p)
-                if tc.name == "run_command":
+                if tc.name in ("run_command", "execute_code"):
                     state.commands_run += 1
             else:
                 state.last_failure = result[:500]
@@ -536,6 +577,13 @@ def run_agent(
             if blocked is not None:
                 ev["blocked"] = True
                 ev["governor"] = True
+            if tc.name == "execute_code" and blocked is None:
+                execute_code_calls += 1
+                script_time_ms += int(ev.get("duration_ms") or 0)
+            if not ok and blocked is None:
+                failed_tool_calls += 1
+            if ok and tc.name in ("write_file", "edit_file") and first_patch_at is None:
+                first_patch_at = time.monotonic()
             _emit(ev)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
             # Recovery nudge after a stretch of redundant activity; stop
@@ -560,6 +608,7 @@ def run_agent(
                     iterations,
                     tool_calls,
                     events,
+                    **_metrics_snapshot(),
                 )
             # Final hardening: revalidate after every tool execution. A slow
             # tool (or a reap during execution) must not continue the batch
@@ -582,9 +631,15 @@ def run_agent(
                     tool_calls,
                     events,
                     lease_lost=True,
+                    **_metrics_snapshot(),
                 )
     return LoopResult(
-        False, "agent stopped: max iterations exceeded", iterations, tool_calls, events
+        False,
+        "agent stopped: max iterations exceeded",
+        iterations,
+        tool_calls,
+        events,
+        **_metrics_snapshot(),
     )
 
 
@@ -627,6 +682,7 @@ def _compact_tool_result(name: str, result: str) -> str:
         "write_file": min(base, 500),
         "edit_file": min(base, 500),
         "run_command": min(base, 4000),
+        "execute_code": min(base, 4000),
         "git_status": min(base, 1800),
         "git_diff": read_cap,
     }
@@ -670,6 +726,8 @@ def _compact_history_message(
                     args[field_name] = _clip_middle(value, 240)
         elif name == "run_command" and isinstance(args.get("command"), str):
             args["command"] = _clip_middle(args["command"], 500)
+        elif name == "execute_code" and isinstance(args.get("code"), str):
+            args["code"] = _clip_middle(args["code"], 500)
         elif name == "search_code" and isinstance(args.get("pattern"), str):
             args["pattern"] = _clip_middle(args["pattern"], 240)
         fn["arguments"] = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
@@ -810,7 +868,7 @@ class _Governor:
                     "file (or the closest lines from the last error), then make a "
                     "different edit."
                 )
-        if name == "run_command":
+        if name in ("run_command", "execute_code"):
             if self.cmd_failures.get(key, 0) >= int(
                 getattr(settings, "LLM_REPEAT_SUPPRESS_COMMANDS", 3)
             ):
@@ -881,7 +939,7 @@ class _Governor:
                 self.read_cache[key] = result
                 evidence = True
             self.read_hits[key] = self.read_hits.get(key, 0) + 1
-        elif name == "run_command":
+        elif name in ("run_command", "execute_code"):
             # Commands can mutate the workspace (formatters, git checkout,
             # codegen), so a cached read may be stale afterwards. Drop the
             # cached content but keep hit counts: the anti-repeat bounds and
@@ -1026,6 +1084,10 @@ def _state_brief(events: list[dict], brief: str = "") -> str:
             elif name == "run_command":
                 cmd = str(args.get("command", ""))[:100]
                 commands.append(f"`{cmd}` -> exit {ev.get('exit_code', '?')}")
+            elif name == "execute_code":
+                commands.append(
+                    f"`execute_code[{ev.get('language') or args.get('language') or 'script'}]` -> exit {ev.get('exit_code', '?')}"
+                )
             if not ok:
                 failed += 1
         parts = []
@@ -1198,12 +1260,26 @@ def _execute(workspace: str, name: str, args: dict, policy=None) -> str:
             if err := _require(args, "command"):
                 return err
             return fn(workspace, args["command"], args.get("cwd", ".") or ".")
+        if name == "execute_code":
+            if err := _require(args, "language", "code"):
+                return err
+            try:
+                timeout_val = int(args.get("timeout_seconds"))
+            except (TypeError, ValueError):
+                timeout_val = None
+            return fn(
+                workspace,
+                args.get("language"),
+                args.get("code"),
+                args.get("working_directory", ".") or ".",
+                timeout_val,
+            )
         return f"ERROR: unhandled tool: {name}"
     except (ValueError, OSError) as exc:
         return f"ERROR: {exc}"
 
 
-_BODY_ARG_KEYS = {"content", "old", "new"}
+_BODY_ARG_KEYS = {"content", "old", "new", "code"}
 
 
 def _summarise_args(args: dict) -> dict:
@@ -1226,8 +1302,12 @@ def _parse_command_result(text: str) -> dict:
     """Structured fields from our own stable rendering (tools._format_command_result).
 
     Returns {} when the text is not a command result (e.g. ERROR lines).
+    `execute_code` prepends a label block (language/cancelled/truncated/
+    timeout_seconds) before the same exit_code block; the leading-label
+    case is accepted here so script outcomes parse identically.
     """
-    if not text.startswith("exit_code:"):
+    marker = text.find("exit_code:")
+    if marker < 0 or (marker and not text.startswith("language: ")):
         return {}
     out: dict = {}
     m = re.search(r"^exit_code:\s*(null|\d+)", text, re.MULTILINE)
@@ -1241,6 +1321,15 @@ def _parse_command_result(text: str) -> dict:
     m = re.search(r"^timed_out:\s*(true|false)", text, re.MULTILINE)
     if m:
         out["timed_out"] = m.group(1) == "true"
+    m = re.search(r"^cancelled:\s*(true|false)", text, re.MULTILINE)
+    if m:
+        out["cancelled"] = m.group(1) == "true"
+    m = re.search(r"^truncated:\s*(true|false)", text, re.MULTILINE)
+    if m:
+        out["truncated"] = m.group(1) == "true"
+    m = re.search(r"^language:\s*(bash|python)\s*$", text, re.MULTILINE)
+    if m:
+        out["language"] = m.group(1)
     return out
 
 
@@ -1300,7 +1389,10 @@ def _output_excerpt(
     Returns "" when nothing safe can be persisted: not a command result, no
     output, or a command that dumps file contents.
     """
-    if not text.startswith("exit_code:") or _command_reads_files(command):
+    if (
+        not text.startswith("exit_code:")
+        and not text.startswith("language: ")
+    ) or _command_reads_files(command):
         return ""
     try:
         body = text.split("--- stdout ---\n", 1)[1]

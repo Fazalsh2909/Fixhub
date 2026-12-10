@@ -2580,7 +2580,7 @@ def run_task_inline(
                 # `oldString not found` edit).
                 if _is_file_change_event(ev) and ev.get("phase") in ("completed", None):
                     _event(db, task.id, "FILE_CHANGED", ev)
-                if ev.get("tool") == "run_command" and ev.get("phase") in ("completed", None):
+                if ev.get("tool") in ("run_command", "execute_code") and ev.get("phase") in ("completed", None):
                     _event(db, task.id, "COMMAND_RUN", ev)
                 import time as _time
 
@@ -2591,7 +2591,7 @@ def run_task_inline(
                 # renew/revalidate before continuing (not just on the
                 # periodic heartbeat). Long = exceeded the cleanup grace.
                 long_tool = (
-                    ev.get("tool") == "run_command"
+                    ev.get("tool") in ("run_command", "execute_code")
                     and isinstance(ev.get("duration_ms"), int)
                     and ev["duration_ms"] >= int(_settings.TOOL_CLEANUP_GRACE_S) * 1000
                 ) or bool(ev.get("timed_out"))
@@ -2744,7 +2744,22 @@ def run_task_inline(
         # Tool events were already persisted live via on_tool; only nudge
         # markers (emitted without on_tool... none — all go through _live)
         # could remain. AGENT_FINISHED is recorded once here.
-        _event(db, task.id, "AGENT_FINISHED", {"summary": result.summary[:2000]})
+        _event(
+            db,
+            task.id,
+            "AGENT_FINISHED",
+            {
+                "summary": result.summary[:2000],
+                "model_calls": int(getattr(result, "model_calls", 0) or 0),
+                "tool_calls": int(getattr(result, "tool_calls", 0) or 0),
+                "execute_code_calls": int(getattr(result, "execute_code_calls", 0) or 0),
+                "model_time_s": float(getattr(result, "model_time_s", 0.0) or 0.0),
+                "script_time_s": float(getattr(result, "script_time_s", 0.0) or 0.0),
+                "failed_tool_calls": int(getattr(result, "failed_tool_calls", 0) or 0),
+                "time_to_first_patch_s": getattr(result, "time_to_first_patch_s", None),
+                "iterations": int(getattr(result, "iterations", 0) or 0),
+            },
+        )
         db.commit()
 
         if result.cancelled:

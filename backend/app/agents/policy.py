@@ -82,8 +82,13 @@ class ToolPolicy:
                     f"ERROR: '{path}' is outside this assignment's scope. "
                     "Allowed: " + ", ".join(self.scope.allowed_paths[:6])
                 )
-        if tool == "run_command":
-            command = str(payload.get("command", "") or "")
+        if tool in ("run_command", "execute_code"):
+            # For execute_code the effective script is `code`; the sandbox
+            # denylist still applies host-side and inside the guest. This
+            # server-side pass is the multi-agent belt on top.
+            command = str(
+                payload.get("command", "") or payload.get("code", "") or ""
+            )
             for pattern in _FORBIDDEN_COMMAND_PATTERNS:
                 if pattern.search(command):
                     return (

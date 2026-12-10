@@ -81,7 +81,7 @@ export interface CurrentActivity {
 
 /** Tool arguments that carry file bodies instead of operational metadata.
  *  The feed never renders them (the backend also drops them from events). */
-const BODY_ARG_KEYS = new Set(["content", "old", "new"]);
+const BODY_ARG_KEYS = new Set(["content", "old", "new", "code"]);
 
 const TOOL_KINDS: Record<string, ActivityKind> = {
   read_file: "read",
@@ -90,6 +90,7 @@ const TOOL_KINDS: Record<string, ActivityKind> = {
   write_file: "edit",
   edit_file: "edit",
   run_command: "command",
+  execute_code: "command",
   git_status: "git",
   git_diff: "git",
   ide_save: "edit",
@@ -240,6 +241,10 @@ function toolTitle(
       return payload.ok === false ? `Could not update ${path}` : `Updating ${path}`;
     case "run_command":
       return command ? `Running \`${trim(command, 90)}\`` : "Running a command";
+    case "execute_code": {
+      const lang = str(payload.language) || str(args.language) || "script";
+      return `Running a ${lang} script`;
+    }
     case "git_status":
       return "Checking git status";
     case "git_diff":
@@ -260,7 +265,10 @@ function toolDetail(
   title: string,
 ): string {
   let detail = "";
-  if (tool === "run_command" || tool === "ide_terminal") detail = str(args.command);
+  if (tool === "execute_code") {
+    // The script body is never persisted; its language is the detail.
+    detail = str(payload.language) || str(args.language) || "";
+  } else if (tool === "run_command" || tool === "ide_terminal") detail = str(args.command);
   else if (args.path) detail = args.path;
   else if (tool === "search_code") detail = str(args.pattern);
 
@@ -298,7 +306,7 @@ export function formatToolActivity(
   const kind: ActivityKind =
     tool === "model"
       ? "model"
-      : (tool === "run_command" || tool === "ide_terminal") && isTestCommand(str(args.command))
+      : (tool === "run_command" || tool === "ide_terminal" || tool === "execute_code") && isTestCommand(str(args.command))
         ? "command"
         : TOOL_KINDS[tool] || "lifecycle";
   const command = str(args.command) || undefined;
@@ -325,7 +333,7 @@ export function formatToolActivity(
       ? "running"
       : tool === "model" && payload.ok === false
         ? "failed"
-        : tool === "run_command" || tool === "ide_terminal"
+        : tool === "run_command" || tool === "ide_terminal" || tool === "execute_code"
           ? commandTone(payload)
           : toolTone(payload),
     at: event.at,
@@ -778,6 +786,7 @@ const RUNNING_HINTS: Record<string, string> = {
   list_directory: "Inspecting",
   search_code: "Searching",
   run_command: "Running",
+  execute_code: "Running a script",
   write_file: "Editing",
   edit_file: "Editing",
 };

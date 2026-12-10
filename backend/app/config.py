@@ -98,6 +98,20 @@ class Settings(BaseSettings):
 
     # Agent tool bounds
     TOOL_OUTPUT_MAX_BYTES: int = 20_000
+    # Batched execution (`execute_code`): OFF by default. When 0, the model
+    # never sees the `execute_code` schema and the existing individual tools
+    # work exactly as before. When 1, the agent may batch related search,
+    # read, edit and test steps into one bounded script that still runs only
+    # inside the task Firecracker workspace, through the same sandbox
+    # command path (scrubbed env, denylist, timeout, output caps, process
+    # group kill). FixHub still owns git, diff validation and publishing.
+    BATCHED_EXECUTION_ENABLED: int = 0
+    # Per-call bounds for `execute_code`. The model may request less; it can
+    # never exceed these. Timeout is also clamped to the remaining agent
+    # runtime and to COMMAND_TIMEOUT_S in the loop.
+    EXECUTE_CODE_MAX_TIMEOUT_S: int = 180
+    EXECUTE_CODE_MAX_BYTES: int = 50_000
+    EXECUTE_CODE_MAX_SCRIPT_CHARS: int = 20_000
 
     # Social login (Google + GitHub login)
     # These are read-only OAuth flows; tokens are never stored on the server.
@@ -534,6 +548,23 @@ def validate_execution_mode(s=None) -> None:
         raise ValueError(
             f"MULTI_AGENT_MAX_REVISIONS must be >= 0 (got {revisions})"
         )
+    try:
+        batched = int(getattr(cfg, "BATCHED_EXECUTION_ENABLED", 0))
+    except (TypeError, ValueError):
+        raise ValueError("BATCHED_EXECUTION_ENABLED must be 0 or 1") from None
+    if batched not in (0, 1):
+        raise ValueError(f"BATCHED_EXECUTION_ENABLED must be 0 or 1 (got {batched})")
+    for name in (
+        "EXECUTE_CODE_MAX_TIMEOUT_S",
+        "EXECUTE_CODE_MAX_BYTES",
+        "EXECUTE_CODE_MAX_SCRIPT_CHARS",
+    ):
+        try:
+            value = int(getattr(cfg, name))
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be an integer") from None
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0 (got {value})")
     try:
         reassign = int(getattr(cfg, "MULTI_AGENT_REASSIGN", 1))
     except (TypeError, ValueError):

@@ -1,8 +1,15 @@
-"""Smallest useful tool set: 8 tools, all jailed to the task workspace.
+"""Smallest useful tool set: 9 tools, all jailed to the task workspace.
 
 - paths are repo-relative; absolute paths and `..` escapes are rejected
 - sensitive files (.env, keys, secrets) are never returned
 - outputs are bounded (TOOL_OUTPUT_MAX_BYTES); large results truncate with notice
+- `execute_code` (feature-flagged, off by default) runs one bounded bash or
+  python script through the SAME sandbox command path as `run_command`:
+  same jailed cwd, same scrubbed env, same denylist, same timeout, same
+  output caps, same process-group kill. It can batch search + read + edit +
+  test steps into one model round trip, but it cannot escape the workspace,
+  read sensitive files, or touch git/GitHub. FixHub still owns commit,
+  branch, push and PR creation.
 """
 from __future__ import annotations
 
@@ -431,6 +438,166 @@ def run_command(workspace: str, command: str, cwd: str = ".") -> str:
     return _format_command_result(res)
 
 
+def _batched_enabled() -> bool:
+    try:
+        return int(getattr(settings, "BATCHED_EXECUTION_ENABLED", 0) or 0) == 1
+    except Exception:
+        return False
+
+
+def _execute_code_limits() -> tuple[int, int, int]:
+    """(max_timeout_s, max_output_bytes, max_script_chars); safe fallbacks."""
+    def _pos(name: str, fallback: int) -> int:
+        try:
+            value = int(getattr(settings, name, fallback) or fallback)
+        except Exception:
+            return fallback
+        return value if value > 0 else fallback
+
+    return (
+        _pos("EXECUTE_CODE_MAX_TIMEOUT_S", 180),
+        _pos("EXECUTE_CODE_MAX_BYTES", 50_000),
+        _pos("EXECUTE_CODE_MAX_SCRIPT_CHARS", 20_000),
+    )
+
+
+def _bash_single_quote(value: str) -> str:
+    """JSON-safe POSIX single-quoting for a literal string.
+
+    Wraps the value in single quotes and escapes embedded single quotes with
+    the standard '\'' sequence, so the script text can never break out of
+    the heredoc driver and the host Python string stays a plain literal.
+    """
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _build_execute_code_command(language: str, code: str) -> str:
+    """Build the shell command for one `execute_code` script.
+
+    bash: the model script runs verbatim as the shell command and inherits
+    `set -euo pipefail` discipline from the prompt. The sandbox denylist
+    `_check_allowed` still scans the built text host-side (and guest-side
+    via `exec_in_guest`).
+
+    python: the model code is embedded as a JSON string literal and piped to
+    the interpreter on stdin, so no temp file is written into the workspace
+    and the code cannot be mangled by shell quoting. JSON strings are also
+    valid Python literals, so `__import__('json').loads(...)` recovers the
+    exact text. Everything still runs inside the jailed cwd with the
+    scrubbed sandbox env.
+
+    The interpreter name is backend-dependent: the Firecracker guest (POSIX
+    sh) has `python3`; the Windows host backend runs cmd.exe, where `python3`
+    is the Microsoft Store stub and `printf` does not exist. On the host
+    backend the script is passed via `python -c` with a JSON-decoded exec, so
+    the same tool works on both. (Production execution is Firecracker; the
+    host path is dev/test only.)
+    """
+    import json as _json
+
+    if language == "bash":
+        return code
+    payload = _json.dumps(code)
+    if _use_firecracker():
+        return "printf '%s' " + _bash_single_quote(payload) + " | python3 -"
+    # Host backend (dev/test): cmd.exe has no printf and mangles embedded
+    # double quotes in argv, so pass the script on stdin via a tiny driver
+    # instead: `python -c "driver"` reads the JSON payload from stdin.
+    # cmd supports `type | interp` only through a pipe, which is exactly
+    # what this builds; the payload itself never appears in argv.
+    import sys as _sys
+
+    interp = _sys.executable or "python"
+    driver = "import json,sys;exec(json.loads(sys.stdin.read()))"
+    return f'echo {payload} | "{interp}" -c "{driver}"'
+
+
+def execute_code(
+    workspace: str,
+    language: str,
+    code: str,
+    cwd: str = ".",
+    timeout_seconds: int | None = None,
+) -> str:
+    """Run one bounded bash or python script inside the task workspace.
+
+    Same execution boundary as `run_command` (dispatches to the active
+    sandbox backend, same cwd jail, same scrubbed env, same denylist).
+    Off by default: `BATCHED_EXECUTION_ENABLED=0` refuses here too, so even a
+    caller that bypasses the schema filter cannot run a script. Output is
+    head/tail bounded to `EXECUTE_CODE_MAX_BYTES` so a noisy script cannot
+    flood model context; the sandbox already caps each stream.
+    """
+    if not _batched_enabled():
+        return (
+            "ERROR: execute_code is disabled (BATCHED_EXECUTION_ENABLED=0). "
+            "Use the individual tools (run_command, search_code, read_file, "
+            "edit_file) instead."
+        )
+    lang = str(language or "").strip().lower()
+    if lang not in ("bash", "python"):
+        return f"ERROR: language must be 'bash' or 'python' (got {language!r})"
+    script = "" if code is None else str(code)
+    if not script.strip():
+        return "ERROR: code is required and must be non-empty"
+    max_timeout, max_bytes, max_script_chars = _execute_code_limits()
+    if len(script) > max_script_chars:
+        return (
+            f"ERROR: code exceeds the execute_code size limit "
+            f"({len(script)} > {max_script_chars} chars). Split it into "
+            "smaller scripts."
+        )
+    try:
+        _resolve(workspace, (cwd or ".").strip() or ".")
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+    cmd_timeout = int(getattr(settings, "COMMAND_TIMEOUT_S", 180) or 180)
+    requested = None
+    if timeout_seconds is not None:
+        try:
+            requested = int(timeout_seconds)
+        except (TypeError, ValueError):
+            return "ERROR: timeout_seconds must be an integer number of seconds"
+    timeout = min(max_timeout, cmd_timeout)
+    if requested is not None:
+        timeout = min(timeout, max(1, requested))
+    command = _build_execute_code_command(lang, script)
+    if _use_firecracker() and _is_raw_git(command):
+        return (
+            "ERROR: git is unavailable inside the sandbox: the workspace "
+            "has no .git. FixHub owns Git; use the git_status and git_diff "
+            "tools instead."
+        )
+    try:
+        from app.sandbox.backend import run_command as _dispatch
+
+        res = _dispatch(workspace, command, cwd=cwd, timeout_s=timeout)
+    except _sandbox.SandboxBlockedError as exc:
+        return f"ERROR: blocked: {exc}"
+    except Exception as exc:
+        return f"ERROR: blocked: {exc}"
+    rendered = _format_command_result(res)
+    label = (
+        f"language: {lang}\n"
+        f"cancelled: false\n"
+        f"truncated: {'true' if res.truncated else 'false'}\n"
+        f"timeout_seconds: {timeout}\n"
+    )
+    # Bounded for the model: keep head + tail, note the omission. The sandbox
+    # already capped output; this is the tighter batch cap.
+    if len(rendered) > max_bytes:
+        keep = max(200, max_bytes - 120)
+        head = int(keep * 0.6)
+        tail = keep - head
+        rendered = (
+            rendered[:head]
+            + f"\n[...execute_code output truncated to {max_bytes} bytes...]\n"
+            + (rendered[-tail:] if tail else "")
+        )
+        label = label.replace("truncated: false", "truncated: true")
+    return label + rendered
+
+
 def _git_direct(workspace: str, *args: str, cap: int = 8000) -> str:
     """Run git without shell pipes (Windows-safe) and truncate in Python."""
     import subprocess as _sp
@@ -488,9 +655,29 @@ TOOL_SCHEMAS: list[dict] = [
     {"type": "function", "function": {"name": "write_file", "description": "Create/overwrite a file." + _REL, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
     {"type": "function", "function": {"name": "edit_file", "description": "Exact-string edit of a file." + _REL, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["path", "old", "new"]}}},
     {"type": "function", "function": {"name": "run_command", "description": "Run a shell command with a fixed repository-relative working directory (no cd needed, never pwd). Returns structured exit_code/stdout/stderr/cwd/duration_ms/timed_out; exit_code is authoritative.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string", "default": "."}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "execute_code", "description": "Run ONE bounded bash or python script inside the sandbox workspace (same jail, env scrubbing, denylist, timeout and output caps as run_command). Use it to batch related steps that do not need a model decision between them: targeted rg search, bounded file inspection, a scoped edit, then a focused test, reporting a concise summary. Returns language/exit_code/stdout/stderr/duration_ms/timed_out/cancelled/truncated/timeout_seconds; output is head/tail capped. Never git/gh/ssh/curl-to-shell, never outside the workspace, never secrets. FixHub still owns commit, push and PR creation. Keep scripts small and targeted; use the individual tools when a separate result or decision is genuinely needed.", "parameters": {"type": "object", "properties": {"language": {"type": "string", "enum": ["bash", "python"]}, "code": {"type": "string"}, "timeout_seconds": {"type": "integer", "default": 60}, "working_directory": {"type": "string", "default": "."}}, "required": ["language", "code"]}}},
     {"type": "function", "function": {"name": "git_status", "description": "git status porcelain of the repository.", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "git_diff", "description": "Bounded git diff of the repository.", "parameters": {"type": "object", "properties": {}, "required": []}}},
 ]
+
+
+def available_tool_schemas(allowed_tools=None) -> list[dict]:
+    """Schemas the model may see for one run.
+
+    `execute_code` is included only when `BATCHED_EXECUTION_ENABLED=1`.
+    Every other schema is always present. `allowed_tools` (multi-agent)
+    narrows further; it can never widen past the flag.
+    """
+    schemas = TOOL_SCHEMAS
+    if not _batched_enabled():
+        schemas = [
+            s for s in schemas if s["function"]["name"] != "execute_code"
+        ]
+    if allowed_tools is None:
+        return list(schemas)
+    allowed = {str(n) for n in allowed_tools}
+    return [s for s in schemas if s["function"]["name"] in allowed]
+
 
 DISPATCH = {
     "list_directory": list_directory,
@@ -499,6 +686,7 @@ DISPATCH = {
     "write_file": write_file,
     "edit_file": edit_file,
     "run_command": run_command,
+    "execute_code": execute_code,
     "git_status": git_status,
     "git_diff": git_diff,
 }

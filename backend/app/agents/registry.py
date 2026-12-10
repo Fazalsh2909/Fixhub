@@ -66,6 +66,12 @@ class AgentSpec:
 _READ_TOOLS = ("list_directory", "read_file", "search_code", "git_status", "git_diff")
 _WRITE_TOOLS = _READ_TOOLS + ("write_file", "edit_file", "run_command")
 _EXEC_TOOLS = _READ_TOOLS + ("run_command",)
+# Batched execution is granted only to agents that may already execute
+# commands. `available_tool_schemas` still removes `execute_code` when
+# BATCHED_EXECUTION_ENABLED=0, even though the name is listed here, so
+# disabled behaviour is exactly the previous behaviour.
+_WRITE_BATCHED_TOOLS = _WRITE_TOOLS + ("execute_code",)
+_EXEC_BATCHED_TOOLS = _EXEC_TOOLS + ("execute_code",)
 
 REGISTRY: dict[str, AgentSpec] = {
     "orchestrator": AgentSpec(
@@ -88,7 +94,7 @@ REGISTRY: dict[str, AgentSpec] = {
         role="Fix application bugs and implement scoped feature requests.",
         discipline="application",
         prompt_doc="issue_fixer.md",
-        allowed_tools=_WRITE_TOOLS,
+        allowed_tools=_WRITE_BATCHED_TOOLS,
         modifying=True,
         risk="medium",
         max_model_calls=60,
@@ -103,7 +109,7 @@ REGISTRY: dict[str, AgentSpec] = {
         role="Repair build, workflow, dependency and container pipeline failures.",
         discipline="ci",
         prompt_doc="cicd_fixer.md",
-        allowed_tools=_WRITE_TOOLS,
+        allowed_tools=_WRITE_BATCHED_TOOLS,
         modifying=True,
         risk="high",
         max_model_calls=60,
@@ -118,7 +124,7 @@ REGISTRY: dict[str, AgentSpec] = {
         role="Add or repair regression coverage without weakening assertions.",
         discipline="quality",
         prompt_doc="test_engineer.md",
-        allowed_tools=_WRITE_TOOLS,
+        allowed_tools=_WRITE_BATCHED_TOOLS,
         modifying=True,
         risk="medium",
         max_model_calls=45,
@@ -133,7 +139,7 @@ REGISTRY: dict[str, AgentSpec] = {
         role="Independently review correctness, scope and regressions of the diff.",
         discipline="review",
         prompt_doc="code_reviewer.md",
-        allowed_tools=_EXEC_TOOLS,
+        allowed_tools=_EXEC_BATCHED_TOOLS,
         modifying=False,
         risk="low",
         max_model_calls=30,
@@ -163,7 +169,7 @@ REGISTRY: dict[str, AgentSpec] = {
         role="Read-only root-cause investigation with evidence-backed hypotheses.",
         discipline="analysis",
         prompt_doc="investigator.md",
-        allowed_tools=_EXEC_TOOLS,
+        allowed_tools=_EXEC_BATCHED_TOOLS,
         modifying=False,
         risk="low",
         max_model_calls=30,
@@ -217,9 +223,4 @@ def tool_schemas(spec: AgentSpec) -> list[dict]:
     """
     from app.agent import tools as _tools
 
-    allowed = set(spec.allowed_tools)
-    return [
-        schema
-        for schema in _tools.TOOL_SCHEMAS
-        if schema["function"]["name"] in allowed
-    ]
+    return _tools.available_tool_schemas(spec.allowed_tools)

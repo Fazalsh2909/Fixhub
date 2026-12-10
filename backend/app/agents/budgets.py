@@ -101,6 +101,8 @@ class BudgetTracker:
         self.model_calls = 0
         self.tool_calls = 0
         self.commands = 0
+        self.execute_code_calls = 0
+        self.script_time_s = 0.0
         self.input_tokens = 0
         self.output_tokens = 0
         self.stop_reason = ""
@@ -108,10 +110,18 @@ class BudgetTracker:
     def note_model_call(self) -> None:
         self.model_calls += 1
 
-    def note_tool_call(self, tool_name: str = "") -> None:
+    def note_tool_call(self, tool_name: str = "", duration_s: float = 0.0) -> None:
         self.tool_calls += 1
         if tool_name == "run_command":
             self.commands += 1
+        elif tool_name == "execute_code":
+            # One batched script is one command against the command budget;
+            # the per-call counter exists so benchmarking can credit the
+            # round trips saved separately.
+            self.commands += 1
+            self.execute_code_calls += 1
+            if duration_s and duration_s > 0:
+                self.script_time_s += float(duration_s)
 
     def refresh_tokens(self) -> None:
         if self._token_source is None:
@@ -172,6 +182,8 @@ class BudgetTracker:
             "model_calls": self.model_calls,
             "tool_calls": self.tool_calls,
             "commands": self.commands,
+            "execute_code_calls": self.execute_code_calls,
+            "script_time_s": round(self.script_time_s, 3),
             "input_tokens": self.input_tokens or None,
             "output_tokens": self.output_tokens or None,
             "elapsed_s": round(self.elapsed_s, 3),

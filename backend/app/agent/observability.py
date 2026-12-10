@@ -141,7 +141,7 @@ def sanitise_args(args: dict | None) -> dict:
     """Operational tool arguments only: no file bodies, redacted, bounded."""
     out: dict = {}
     for key, value in (args or {}).items():
-        if key in {"content", "old", "new"}:
+        if key in {"content", "old", "new", "code"}:
             continue
         if value is None or isinstance(value, (dict, list)):
             continue
