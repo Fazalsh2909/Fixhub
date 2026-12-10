@@ -1285,6 +1285,7 @@ def rerun_task(
 
         fields: dict = {
             "error": "",
+            "cancel_requested": 0,
             "claimed_by": "",
             "claimed_at": None,
             "lease_expires_at": None,
@@ -1355,6 +1356,10 @@ def rerun_task(
             return _github_authorization_required(reason)
         row.run_origin = "user"
         row.run_actor_id = user.id
+        # An explicit browser Run Now on a QUEUED row is the one deliberate
+        # override of a stop: without clearing the flag the worker would
+        # refuse the claim and the task could never run again.
+        row.cancel_requested = 0
         if status == "QUEUED":
             from app.db.database import utcnow as _utcnow
             from app.tasks import lifecycle as _lifecycle
@@ -1637,6 +1642,29 @@ def cancel_task(
     db.add(TaskEvent(task_id=t.id, type="CANCEL_REQUESTED", data_json="{}"))
     db.commit()
     return {"task_id": task_id, "status": t.status, "cancel_requested": True}
+
+
+@app.post("/api/tasks/{task_id}/stop")
+def stop_task_endpoint(
+    task_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(_db),
+) -> dict:
+    """Stop a task's active work (Stop button beside Run now).
+
+    Authenticated + CSRF + ownership (404 for another user's task). Cancels
+    this task's queued/deferred/scheduled RQ jobs, asks a running worker to
+    stop gracefully through the durable cancel flag, then force-stops the
+    started job after a bounded wait if needed. Idempotent: a repeated stop
+    on a terminal task is a no-op that reports `already_terminal`. Never
+    touches other tasks' jobs, history, logs or artifacts.
+    """
+    from app.tasks.service import stop_task as _stop_task
+
+    require_csrf(request)
+    require_owned_task(task_id, user, db)
+    return _stop_task(task_id, user_id=int(user.id))
 
 
 @app.post("/api/cron/ci-watch")

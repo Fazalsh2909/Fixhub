@@ -1126,7 +1126,7 @@ def claim_task(
         claimable = or_(claimable, Task.status == "AWAITING_CI")
     rows = (
         db.query(Task)
-        .filter(Task.id == task_id, claimable)
+        .filter(Task.id == task_id, claimable, Task.cancel_requested == 0)
         .update(
             {
                 "status": "RUNNING",
@@ -1145,6 +1145,354 @@ def claim_task(
         return None
     db.expire_all()
     return db.query(Task).filter(Task.id == task_id).first()
+
+
+# --- Stop (Stop button) ----------------------------------------------------
+#
+# One durable record decides everything: `Task.cancel_requested` plus a
+# `STOP_REQUESTED` event. The reconciler, boot recovery, `claim_task`, the
+# worker claim path and the agent loop all read that flag, so a stopped task
+# cannot be re-enqueued or re-claimed by any automatic path. Only an explicit
+# Run Now / Retry clears the flag.
+
+#: Task states with live work that Stop must interrupt.
+STOPPABLE_STATUSES = frozenset({"QUEUED", "RUNNING"})
+
+#: Task states that are already finished. Stop on these changes nothing.
+STOP_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "BLOCKED", "CANCELLED", "NEEDS_REVIEW", "AWAITING_CI"})
+
+
+def _stop_already_recorded(db, task_id: int) -> bool:
+    """True when a STOP_REQUESTED event already exists for this task.
+
+    The flag alone is not proof: assignment cancel also sets it. The event is
+    the auditable record, so the check reads it in the same session.
+    """
+    row = (
+        db.query(TaskEvent.id)
+        .filter(TaskEvent.task_id == int(task_id), TaskEvent.type == "STOP_REQUESTED")
+        .first()
+    )
+    return row is not None
+
+
+def _stop_requested(db, task: Task) -> bool:
+    """True when the durable stop flag is set (fresh read, never cached)."""
+    try:
+        db.refresh(task)
+    except Exception:
+        pass
+    return bool(int(getattr(task, "cancel_requested", 0) or 0))
+
+
+def _stop_assignment_rows(db, task_id: int) -> int:
+    """Mark this task's unfinished assignments CANCELLED. Returns the count.
+
+    Only rows of THIS task change. A running agent thread observes the task
+    cancel flag at its next check and ends; its own row update races with
+    this one, so the update is conditional on the row still being unfinished.
+    """
+    from app.db.database import utcnow
+    from app.db.models import AgentAssignment
+
+    now = utcnow()
+    rows = (
+        db.query(AgentAssignment)
+        .filter(
+            AgentAssignment.task_id == int(task_id),
+            AgentAssignment.status.in_(["PENDING", "RUNNING"]),
+        )
+        .update(
+            {"status": "CANCELLED", "error": "stopped by user", "updated_at": now},
+            synchronize_session=False,
+        )
+    )
+    return int(rows or 0)
+
+
+def _stop_agent_run_rows(db, task_id: int) -> int:
+    """Mark this task's unfinished agent runs CANCELLED. Returns the count."""
+    from app.db.database import utcnow
+    from app.db.models import AgentRun
+
+    now = utcnow()
+    rows = (
+        db.query(AgentRun)
+        .filter(
+            AgentRun.task_id == int(task_id),
+            AgentRun.status.in_(["QUEUED", "RUNNING"]),
+        )
+        .update(
+            {
+                "status": "CANCELLED",
+                "stop_reason": "stopped_by_user",
+                "error": "stopped by user",
+                "finished_at": now,
+            },
+            synchronize_session=False,
+        )
+    )
+    return int(rows or 0)
+
+
+def _stop_orchestration_row(db, task_id: int) -> bool:
+    """Move this task's orchestration run to FAILED. Returns True if moved.
+
+    The orchestration machine has no CANCELLED state: FAILED is its terminal
+    stop state, with the reason kept in `error`. A terminal run never moves.
+    """
+    from app.db.database import utcnow
+    from app.db.models import OrchestrationRun
+
+    now = utcnow()
+    rows = (
+        db.query(OrchestrationRun)
+        .filter(
+            OrchestrationRun.task_id == int(task_id),
+            ~OrchestrationRun.status.in_(["COMPLETED", "FAILED"]),
+        )
+        .update(
+            {
+                "status": "FAILED",
+                "error": "stopped by user",
+                "finished_at": now,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+    )
+    return int(rows or 0) == 1
+
+
+def _finalize_stopped_task(db, task: Task, *, at: str) -> bool:
+    """RUNNING/QUEUED -> CANCELLED for a stopped task. Returns True if moved.
+
+    Preserves history, logs and artifacts: it records one CANCELLED event and
+    cleans up the workspace and sandbox resources, nothing more.
+    """
+    moved = cas_status(
+        db,
+        int(task.id),
+        {"QUEUED", "RUNNING"},
+        "CANCELLED",
+        error="stopped by user",
+        cancel_requested=1,
+    )
+    if not moved:
+        return False
+    _event(db, int(task.id), "CANCELLED", {"at": at, "reason": "stopped_by_user"})
+    db.commit()
+    _cleanup(int(task.id))
+    return True
+
+
+def _wait_for_stop_finalization(task_id: int, *, timeout_s: float, poll_s: float = 0.25) -> str:
+    """Poll the task status until it leaves QUEUED/RUNNING or time runs out.
+
+    Returns the last seen status. The wait is bounded by `timeout_s`; it is a
+    read-only poll on short-lived sessions, never a lock on the task row.
+    """
+    import time as _time
+
+    from app.db.models import Task as _Task
+
+    deadline = _time.monotonic() + max(0.0, float(timeout_s))
+    last = ""
+    while True:
+        s = SessionLocal()
+        try:
+            row = s.query(_Task).filter(_Task.id == int(task_id)).first()
+            last = str(row.status or "") if row is not None else ""
+        except Exception:
+            last = ""
+        finally:
+            s.close()
+        if last and last not in STOPPABLE_STATUSES:
+            return last
+        if _time.monotonic() >= deadline:
+            return last
+        _time.sleep(max(0.01, float(poll_s)))
+
+
+def stop_task(task_id: int, *, user_id: int | None = None) -> dict:
+    """Stop one task's active work. Idempotent; safe under races. Never raises.
+
+    Order matters:
+    1. Set the durable stop flag and record STOP_REQUESTED. Every automatic
+       path (reconciler, boot recovery, claim) reads this flag first, so no
+       new execution can start from this moment on.
+    2. Cancel this task's queued/deferred/scheduled RQ jobs by their
+       deterministic ids only. Nothing else in Redis is touched.
+    3. For a running task, the agent loop observes the flag at its next
+       iteration and ends the run itself, writing CANCELLED. Wait a bounded
+       time for that graceful end.
+    4. If the task is still RUNNING after the grace wait, force-stop the
+       started RQ job, wait a bounded time again, then finalize the database
+       state here (the worker may be dead and unable to write it).
+
+    Returns {task_id, status, stopped, already_terminal, forced, message}.
+    """
+    db = SessionLocal()
+    try:
+        task = db.query(Task).filter(Task.id == int(task_id)).first()
+        if task is None:
+            return {
+                "task_id": int(task_id),
+                "status": "",
+                "stopped": False,
+                "already_terminal": False,
+                "forced": False,
+                "message": "task not found",
+            }
+        status = str(task.status or "").upper()
+        if status in STOP_TERMINAL_STATUSES:
+            return {
+                "task_id": int(task.id),
+                "status": status,
+                "stopped": False,
+                "already_terminal": True,
+                "forced": False,
+                "message": f"task is already {status.lower()}; nothing to stop",
+            }
+        already = _stop_already_recorded(db, int(task.id))
+        # 1. Durable stop flag + audit event (once).
+        task.cancel_requested = 1
+        if not already:
+            _event(
+                db,
+                int(task.id),
+                "STOP_REQUESTED",
+                {"by_user": user_id, "from": status, "reason": "stopped_by_user"},
+            )
+        db.commit()
+        db.expire_all()
+        task = db.query(Task).filter(Task.id == int(task_id)).first()
+        if task is None:
+            return {
+                "task_id": int(task_id),
+                "status": "",
+                "stopped": False,
+                "already_terminal": False,
+                "forced": False,
+                "message": "task not found",
+            }
+        status = str(task.status or "").upper()
+        stopped_assignments = _stop_assignment_rows(db, int(task.id))
+        stopped_runs = _stop_agent_run_rows(db, int(task.id))
+        orchestration_stopped = _stop_orchestration_row(db, int(task.id))
+        db.commit()
+        # 2. Cancel pending RQ jobs for this task only.
+        from app.tasks import queue as _queue
+
+        jobs_cancelled = 0
+        started_ids: list[str] = []
+        q = None
+        try:
+            q = _queue.get_queue()
+        except Exception:
+            q = None
+        if q is not None:
+            try:
+                pending = _queue.cancel_pending_jobs(q, _queue.stop_job_ids(task))
+                jobs_cancelled = int(pending.get("cancelled") or 0)
+                started_ids = [str(j) for j in (pending.get("started") or [])]
+            except Exception:
+                jobs_cancelled = 0
+        # Queued work is final now: no worker will claim it (cancel flag),
+        # and its pending jobs are gone from Redis.
+        if status == "QUEUED":
+            _finalize_stopped_task(db, task, at="stop_endpoint")
+            db.expire_all()
+            final = db.query(Task).filter(Task.id == int(task_id)).first()
+            return {
+                "task_id": int(task.id),
+                "status": str(final.status or "CANCELLED") if final else "CANCELLED",
+                "stopped": True,
+                "already_terminal": False,
+                "forced": False,
+                "jobs_cancelled": jobs_cancelled,
+                "assignments_cancelled": stopped_assignments,
+                "agent_runs_cancelled": stopped_runs,
+                "orchestration_stopped": bool(orchestration_stopped),
+                "message": "queued work cancelled; the task will not start",
+            }
+        # 3. Running: give the worker a bounded grace period to end gracefully.
+        if _stop_requested(db, task):
+            # The flag is set; the loop observes it. Wait for the worker.
+            pass
+        grace = float(getattr(settings, "TASK_STOP_GRACE_S", 20.0) or 0.0)
+        waited = _wait_for_stop_finalization(int(task.id), timeout_s=grace)
+        if waited and waited not in STOPPABLE_STATUSES:
+            db.expire_all()
+            final = db.query(Task).filter(Task.id == int(task_id)).first()
+            return {
+                "task_id": int(task.id),
+                "status": str(final.status or waited) if final else waited,
+                "stopped": True,
+                "already_terminal": False,
+                "forced": False,
+                "jobs_cancelled": jobs_cancelled,
+                "assignments_cancelled": stopped_assignments,
+                "agent_runs_cancelled": stopped_runs,
+                "orchestration_stopped": bool(orchestration_stopped),
+                "message": "running work stopped by the worker loop",
+            }
+        # 4. Still running: force stop the started job, then finalize here.
+        forced = False
+        if q is not None and started_ids:
+            for job_id in started_ids:
+                if _queue.request_stop_started_job(q, job_id):
+                    forced = True
+        if q is not None and not started_ids:
+            # The started job may have appeared after the first probe.
+            try:
+                again = _queue.cancel_pending_jobs(q, _queue.stop_job_ids(task))
+                jobs_cancelled += int(again.get("cancelled") or 0)
+                for job_id in [str(j) for j in (again.get("started") or [])]:
+                    if _queue.request_stop_started_job(q, job_id):
+                        forced = True
+            except Exception:
+                pass
+        force_wait = float(getattr(settings, "TASK_STOP_FORCE_WAIT_S", 10.0) or 0.0)
+        waited = _wait_for_stop_finalization(int(task.id), timeout_s=force_wait)
+        if not (waited and waited not in STOPPABLE_STATUSES):
+            db.expire_all()
+            fresh = db.query(Task).filter(Task.id == int(task_id)).first()
+            if fresh is not None:
+                _finalize_stopped_task(db, fresh, at="stop_endpoint_forced")
+        db.expire_all()
+        final = db.query(Task).filter(Task.id == int(task_id)).first()
+        return {
+            "task_id": int(task.id),
+            "status": str(final.status or "CANCELLED") if final else "CANCELLED",
+            "stopped": True,
+            "already_terminal": False,
+            "forced": bool(forced),
+            "jobs_cancelled": jobs_cancelled,
+            "assignments_cancelled": stopped_assignments,
+            "agent_runs_cancelled": stopped_runs,
+            "orchestration_stopped": bool(orchestration_stopped),
+            "message": (
+                "running work was force-stopped"
+                if forced
+                else "running work stopped; database state finalized"
+            ),
+        }
+    except Exception as exc:  # stop is best-effort per step, never a 5xx cause
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {
+            "task_id": int(task_id),
+            "status": "",
+            "stopped": False,
+            "already_terminal": False,
+            "forced": False,
+            "message": f"stop could not be completed: {exc}"[:300],
+        }
+    finally:
+        db.close()
 
 
 class _LLMScope:
@@ -1944,9 +2292,13 @@ def run_task_inline(
             return {"status": row.status, "already_claimed": True}
         task = claimed
         if task.cancel_requested:
-            cas_status(db, task.id, {"RUNNING"}, "CANCELLED")
-            _event(db, task.id, "CANCELLED", {"at": "claim"})
-            db.commit()
+            # A stop landed between claim and here. The flag is the durable,
+            # inspectable stop record; a repeated stop must not add a second
+            # terminal event for the same execution.
+            if not _stop_already_recorded(db, task.id):
+                cas_status(db, task.id, {"RUNNING"}, "CANCELLED", error="stopped by user")
+                _event(db, task.id, "CANCELLED", {"at": "claim", "reason": "stopped_by_user"})
+                db.commit()
             _cleanup(task.id)
             return {"status": "CANCELLED"}
         # Final hardening: pre-run budget check (defense in depth behind the
@@ -2393,8 +2745,8 @@ def run_task_inline(
         db.commit()
 
         if result.cancelled:
-            _set(db, task, status="CANCELLED", error="cancelled by user")
-            _event(db, task.id, "CANCELLED", {"at": "agent_run"})
+            _set(db, task, status="CANCELLED", error="stopped by user")
+            _event(db, task.id, "CANCELLED", {"at": "agent_run", "reason": "stopped_by_user"})
             db.commit()
             _cleanup(task.id)
             return {"status": "CANCELLED"}

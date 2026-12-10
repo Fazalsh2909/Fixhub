@@ -306,6 +306,13 @@ class Settings(BaseSettings):
     # Phase 4.5: must exceed AGENT_BUDGET_S + clone/publish slack so the
     # cumulative budget (not the RQ kill) is what normally bounds agent work.
     JOB_TIMEOUT_S: int = 9000
+    # Stop button: after the graceful cancel request, wait this long for the
+    # worker to finish and write the CANCELLED state itself, then force stop.
+    # The wait is bounded and polls the database; it never blocks forever.
+    TASK_STOP_GRACE_S: float = 20.0
+    # Stop button: maximum extra wait after forcing a started job to stop, so
+    # a dead job cannot keep the request open without bound.
+    TASK_STOP_FORCE_WAIT_S: float = 10.0
 
     # --- Multi-agent execution -------------------------------------------------
     # single = the original one-agent path (default, unchanged behaviour).

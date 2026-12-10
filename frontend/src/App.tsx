@@ -51,6 +51,7 @@ import {
 } from "./components/GitHubConnection";
 import { Button, Card, IconButton, SectionLabel, Status, TaskStatus } from "./components/ui";
 import RunTaskButton from "./components/RunTaskButton";
+import StopTaskButton from "./components/StopTaskButton";
 import { Reveal } from "./components/ScrollReveal";
 import {
   connectedCount,
@@ -849,7 +850,10 @@ export default function App() {
             {task && <div className="branch-chip"><GitBranch size={14} /> <code>{task.branch || "branch pending"}</code></div>}
             <div className="toolbar-spacer" />
             {task && (
-              <RunTaskButton task={task} onChanged={refreshExecution} reconnectHref={oauthHref} queue={queue} />
+              <span className="run-stop-row">
+                <RunTaskButton task={task} onChanged={refreshExecution} reconnectHref={oauthHref} queue={queue} />
+                <StopTaskButton task={task} onChanged={refreshExecution} />
+              </span>
             )}
             {task?.pr_url && <Button variant="outline" aria-label={`Open pull request #${task.pr_number} on GitHub`} onClick={() => window.open(task.pr_url!, "_blank")}>Open PR <ArrowUpRight size={14} /></Button>}
           </div>

@@ -125,6 +125,23 @@ export interface RunTaskResult {
   error?: string;
 }
 
+export interface StopTaskResult {
+  task_id: number;
+  /** Actual execution state after the stop attempt. */
+  status: string;
+  /** True when work was stopped (or finalised as stopped) by this call. */
+  stopped: boolean;
+  /** True when the task was already finished and nothing changed. */
+  already_terminal: boolean;
+  /** True when a started job had to be force-stopped. */
+  forced: boolean;
+  jobs_cancelled?: number;
+  assignments_cancelled?: number;
+  agent_runs_cancelled?: number;
+  orchestration_stopped?: boolean;
+  message?: string;
+}
+
 export interface QueueStatusView {
   ok: boolean;
   /** RQ-registered workers (-1 = the count could not be read). */
@@ -170,6 +187,7 @@ export const api = {
   publishedDiff: (id: number) => F(`/api/tasks/${id}/published-diff`).then(j),
   tasks: () => F("/api/tasks").then(j),
   runTask: (id: number): Promise<RunTaskResult> => F(`/api/tasks/${id}/run`, { method: "POST" }).then(j),
+  stopTask: (id: number): Promise<StopTaskResult> => F(`/api/tasks/${id}/stop`, { method: "POST" }).then(j),
   cancelTask: (id: number) => F(`/api/tasks/${id}/cancel`, { method: "POST" }).then(j),
   fromIssue: (repository: string, issue_number: number) =>
     postJSON("/api/tasks/from-issue", { repository, issue_number }),

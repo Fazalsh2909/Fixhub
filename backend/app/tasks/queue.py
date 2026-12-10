@@ -406,6 +406,11 @@ def job_failed(job, exc=None, *args, **kwargs) -> None:
             task = db.query(Task).filter(Task.id == task_id).first()
             if not task or task.status != "RUNNING":
                 return
+            if int(getattr(task, "cancel_requested", 0) or 0):
+                # A user stop forced this job down. The stop endpoint owns the
+                # CANCELLED state and event; a crash record would mislabel a
+                # deliberate stop as a failure. Preserves the stop history.
+                return
             task.status = "FAILED"
             task.error = f"worker job crashed: {err}"[:1000]
             task.updated_at = datetime.now(timezone.utc)
@@ -443,6 +448,98 @@ def _redis_connection():
         return conn
     except Exception:
         return None
+
+
+# --- Stop support ----------------------------------------------------------
+#
+# The Stop endpoint acts only on the deterministic job ids of ONE task. It
+# never flushes Redis and never touches jobs of other tasks or repositories.
+
+#: Job kinds that can still sit in Redis for one task: initial + repair ids.
+def stop_job_ids(task) -> list[str]:
+    """Every deterministic job id that can belong to this one task.
+
+    The recorded `queue_job_id` is included because it is the id the worker
+    actually claimed with; the deterministic ids cover jobs that are queued,
+    deferred, scheduled or waiting for a repair round.
+    """
+    ids: list[str] = []
+    recorded = str(getattr(task, "queue_job_id", "") or "").strip()
+    if recorded:
+        ids.append(recorded)
+    ids.append(f"fixhub-task-{int(task.id)}")
+    attempt = int(getattr(task, "ci_attempt_count", 0) or 0)
+    ids.append(f"fixhub-repair-{int(task.id)}-{attempt}")
+    return list(dict.fromkeys(ids))
+
+
+def cancel_pending_jobs(q, job_ids) -> dict:
+    """Cancel every queued/deferred/scheduled job in `job_ids`. Never raises.
+
+    A started job is reported, not cancelled here: `Job.cancel()` on a started
+    job would only mark it while the worker keeps running it. The caller stops
+    a started job through the worker stop command instead.
+    """
+    out = {"checked": 0, "cancelled": 0, "started": [], "missing": 0, "unknown": 0}
+    for job_id in dict.fromkeys(job_ids):
+        out["checked"] += 1
+        state = job_state(q, job_id)
+        status = str(state.get("status") or "").lower()
+        if status == "started" and state.get("found"):
+            if job_id not in out["started"]:
+                out["started"].append(job_id)
+            continue
+        if state.get("live") is None:
+            out["unknown"] += 1
+            continue
+        if not state.get("found") or status in {"finished", "failed", "canceled"}:
+            out["missing"] += 1
+            continue
+        # queued / deferred / scheduled: remove it from every registry so it
+        # can never start later.
+        try:
+            job = q.fetch_job(job_id)
+            if job is None:
+                out["missing"] += 1
+                continue
+            cancel = getattr(job, "cancel", None)
+            if callable(cancel):
+                cancel()
+            else:
+                job.delete()
+            out["cancelled"] += 1
+        except Exception:
+            # Already canceled (concurrent stop) or a fake queue without the
+            # method: try a plain delete, and count it once.
+            try:
+                if _drop_job(q, job_id):
+                    out["cancelled"] += 1
+                else:
+                    out["unknown"] += 1
+            except Exception:
+                out["unknown"] += 1
+    return out
+
+
+def request_stop_started_job(q, job_id: str) -> bool:
+    """Ask the worker running `job_id` to stop it now. Never raises.
+
+    Uses RQ's own stop-job command (rq.command.send_stop_job_command): the
+    worker marks the job as intentionally stopped and kills its work horse,
+    so the job ends in the failed registry with "Job stopped by user" instead
+    of a crash, and no retry runs. Returns False when the job is not started
+    or has no worker.
+    """
+    try:
+        from rq.command import send_stop_job_command
+
+        conn = getattr(q, "connection", None)
+        if conn is None:
+            return False
+        send_stop_job_command(conn, job_id)
+        return True
+    except Exception:
+        return False
 
 
 def get_queue():

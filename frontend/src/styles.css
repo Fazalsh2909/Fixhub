@@ -1160,6 +1160,15 @@ svg.lucide { flex: none; }
 .run-outcome.warning { color: var(--warning); }
 .run-outcome.error { color: var(--destructive); }
 .run-outcome a { color: var(--info); text-decoration: underline; white-space: nowrap; }
+/* Stop sits immediately right of Run now (same row); its message column stays
+   aligned under the pair so the toolbar does not jump when it appears. */
+.run-stop-row { display: inline-flex; align-items: center; gap: 6px; }
+.stop-controls { display: inline-flex; flex-direction: column; gap: 4px; max-width: 420px; }
+.stop-outcome { display: inline-flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: var(--text-sm); line-height: var(--leading-body); }
+.stop-outcome.success { color: var(--success); }
+.stop-outcome.warning { color: var(--warning); }
+.stop-outcome.error { color: var(--destructive); }
+.stop-outcome.info { color: var(--muted-foreground); }
 .review-run { display: flex; flex-direction: column; gap: 4px; }
 .task-item-action { flex: none; display: inline-flex; align-items: center; }
 .task-item-action .ui-btn { min-height: 26px; padding: 2px 7px; }
