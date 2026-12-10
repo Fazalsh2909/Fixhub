@@ -167,6 +167,25 @@ def db():
 
 
 @pytest.fixture(autouse=True)
+def _isolated_dispatch_cutoff_cache():
+    """The clean-start cutoff is cached per process, so it must not leak.
+
+    A test that reads the policy must never hand it to the next test: the
+    cached value would then exclude rows in a database that has no cutoff.
+    """
+    from app.tasks import cutoff as _cutoff
+
+    def _clear() -> None:
+        _cutoff._cache.update({"read_at": 0.0, "value": None, "target": ""})
+
+    _clear()
+    try:
+        yield
+    finally:
+        _clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_live_perm_cache():
     """The live-permission cache (app/github/install.py) is process-global.
 

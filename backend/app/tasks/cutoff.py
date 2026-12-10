@@ -35,8 +35,10 @@ from datetime import datetime, timezone
 #: How long a process may keep using the cutoff it read.
 CACHE_S = 15
 
-#: `(monotonic read time, value)`. Process-local on purpose.
-_cache: dict = {"read_at": 0.0, "value": None}
+#: `(monotonic read time, value, database target)`. Process-local on purpose,
+#: but keyed by database: a value read for one database must never answer for
+#: another (tests and tooling reuse a process across databases).
+_cache: dict = {"read_at": 0.0, "value": None, "target": ""}
 
 
 def _aware(value):
@@ -48,14 +50,27 @@ def _aware(value):
     return value
 
 
+def _target() -> str:
+    """Identity of the database the cached value came from."""
+    try:
+        from app.config import settings
+
+        return str(getattr(settings, "DATABASE_URL", "") or "")
+    except Exception:
+        return ""
+
+
 def get_cutoff(*, force: bool = False, db=None):
     """The active cutoff as an aware datetime, or None when unset. Never raises."""
     now = time.monotonic()
-    if not force and (now - float(_cache.get("read_at") or 0.0)) < CACHE_S:
+    target = _target()
+    fresh = (now - float(_cache.get("read_at") or 0.0)) < CACHE_S
+    if not force and fresh and str(_cache.get("target") or "") == target:
         return _cache.get("value")
     value = _read(db)
     _cache["read_at"] = time.monotonic()
     _cache["value"] = value
+    _cache["target"] = target
     return value
 
 
@@ -120,6 +135,7 @@ def set_cutoff(*, at: datetime | str | None = None, reason: str = "", set_by: st
         db.refresh(row)
         _cache["read_at"] = time.monotonic()
         _cache["value"] = _aware(row.cutoff_at)
+        _cache["target"] = _target()
         return {
             "ok": True,
             "cutoff_at": _aware(row.cutoff_at).isoformat() if row.cutoff_at else "",
