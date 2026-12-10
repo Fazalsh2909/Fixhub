@@ -65,6 +65,11 @@ class CommandResult:
     truncated: bool = False
     duration_ms: int = 0
     timed_out: bool = False
+    cancelled: bool = False
+    # Kill/cancel was requested but termination was NOT confirmed (process
+    # still alive after kill, or output pipe never closed). Never set
+    # `cancelled=True` in that case; the workspace is quarantined instead.
+    cancelled_uncertain: bool = False
     cwd: str = "."
     # Backward-compat alias (existing callers/tests use .returncode).
     returncode: int | None = None
@@ -110,11 +115,21 @@ def _scrubbed_env() -> dict:
     return env
 
 
+def _is_cancelled_now(is_cancelled) -> bool:
+    if is_cancelled is None:
+        return False
+    try:
+        return bool(is_cancelled())
+    except Exception:
+        return False
+
+
 def run_command(
     workspace: str,
     command: str,
     timeout_s: int | None = None,
     cwd: str = ".",
+    is_cancelled=None,
 ) -> CommandResult:
     """Run a shell command with a fixed cwd inside the workspace.
 
@@ -149,28 +164,106 @@ def run_command(
         text=True,
         **group_kwargs,
     )
+    cancelled = False
+    cancel_uncertain = False
     try:
-        out, err = proc.communicate(timeout=timeout)
+        if is_cancelled is None:
+            out, err = proc.communicate(timeout=timeout)
+        else:
+            # Poll the cancel check while the script runs. On cancel, kill
+            # the whole process group at once (same kill as the timeout
+            # path) so a background writer dies with the script and can
+            # never write to the workspace later.
+            deadline_s = time.monotonic() + float(timeout)
+            while True:
+                remaining = deadline_s - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    out, err = proc.communicate(timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if _is_cancelled_now(is_cancelled):
+                        killed = _kill_tree(proc.pid)
+                        try:
+                            out, err = proc.communicate(timeout=10)
+                        except Exception:
+                            out, err = "", ""
+                            cancel_uncertain = True
+                        if proc.poll() is None:
+                            cancel_uncertain = True
+                            _kill_tree(proc.pid)
+                            try:
+                                out, err = proc.communicate(timeout=5)
+                            except Exception:
+                                pass
+                        if not killed and proc.poll() is None:
+                            cancel_uncertain = True
+                        if cancel_uncertain or proc.poll() is None:
+                            _quarantine_workspace_path(workspace, "host process kill unconfirmed after cancel")
+                            cancelled = False
+                        else:
+                            cancelled = True
+                        break
     except subprocess.TimeoutExpired:
         # Kill the whole process TREE: orphaned grandchildren inherit the
         # pipes, and reaping output would otherwise block until THEY exit
         # (Windows pipe-inheritance deadlock — timeouts became unenforceable).
         _kill_tree(proc.pid)
-        out, err = proc.communicate()
+        timeout_uncertain = False
+        try:
+            out, err = proc.communicate(timeout=10)
+        except Exception:
+            out, err = "", ""
+            timeout_uncertain = True
+            _kill_tree(proc.pid)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except Exception:
+                pass
+        if proc.poll() is None:
+            timeout_uncertain = True
+        if timeout_uncertain:
+            _quarantine_workspace_path(workspace, "host process kill unconfirmed after timeout")
         duration_ms = int((time.monotonic() - started) * 1000)
         return CommandResult(
             exit_code=None,
             stdout=redact(_cap(out or "")),
-            stderr=redact(_cap(err or "")) + "\n[TIMEOUT]",
+            stderr=redact(_cap(err or "")) + ("\n[TIMEOUT_UNCERTAIN] termination not confirmed; workspace quarantined" if timeout_uncertain else "\n[TIMEOUT]"),
             truncated=True,
             duration_ms=duration_ms,
             timed_out=True,
+            cancelled=False,
+            cancelled_uncertain=timeout_uncertain,
             cwd=cwd,
         )
 
     duration_ms = int((time.monotonic() - started) * 1000)
     cap = settings.TOOL_OUTPUT_MAX_BYTES
     truncated = len(out or "") + len(err or "") > cap
+    if cancel_uncertain:
+        return CommandResult(
+            exit_code=None,
+            stdout=redact(_cap(out or "")),
+            stderr=redact(_cap(err or "")) + "\n[CANCELLED_UNCERTAIN] termination not confirmed; workspace quarantined",
+            truncated=True,
+            duration_ms=duration_ms,
+            timed_out=False,
+            cancelled=False,
+            cancelled_uncertain=True,
+            cwd=cwd,
+        )
+    if cancelled:
+        return CommandResult(
+            exit_code=None,
+            stdout=redact(_cap(out or "")),
+            stderr=redact(_cap(err or "")) + "\n[CANCELLED]",
+            truncated=True,
+            duration_ms=duration_ms,
+            timed_out=False,
+            cancelled=True,
+            cwd=cwd,
+        )
     return CommandResult(
         exit_code=proc.returncode,
         stdout=redact(_cap(out or "")),
@@ -182,18 +275,31 @@ def run_command(
     )
 
 
-def _kill_tree(pid: int | None) -> None:
-    """Best-effort kill of a timed-out process TREE. Never raises."""
-    if not pid:
-        return
+def _quarantine_workspace_path(workspace: str, reason: str) -> None:
+    """Quarantine the owning task workspace (host path). Never raises."""
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=15)
-        else:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        from app.repo.workspace import quarantine_for_workspace
+
+        quarantine_for_workspace(workspace, reason)
     except Exception:
         pass
+
+
+def _kill_tree(pid: int | None) -> bool:
+    """Kill a timed-out/cancelled process TREE. Returns True when the kill
+    signal was issued without error (caller still confirms via poll)."""
+    if not pid:
+        return False
+    try:
+        if os.name == "nt":
+            r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, timeout=15)
+            return getattr(r, "returncode", 1) == 0
+        else:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return True
+    except Exception:
+        return False
 
 
 def _cap(text: str) -> str:
@@ -218,9 +324,10 @@ class HostBackend:
         command: str,
         timeout_s: int | None = None,
         cwd: str = ".",
+        is_cancelled=None,
     ):
         return run_command(
-            workspace, command, timeout_s=timeout_s, cwd=cwd
+            workspace, command, timeout_s=timeout_s, cwd=cwd, is_cancelled=is_cancelled
         )
 
     def destroy(self, workspace: str) -> None:

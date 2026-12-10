@@ -379,12 +379,16 @@ def _format_command_result(res) -> str:
     """
     code = "null" if res.exit_code is None else str(res.exit_code)
     timed = "true" if res.timed_out else "false"
+    cancelled = "true" if getattr(res, "cancelled", False) else "false"
+    uncertain = "true" if getattr(res, "cancelled_uncertain", False) else "false"
     tail = "\n[output truncated]" if res.truncated else ""
     return (
         f"exit_code: {code}\n"
         f"cwd: {res.cwd}\n"
         f"duration_ms: {res.duration_ms}\n"
         f"timed_out: {timed}\n"
+        f"cancelled: {cancelled}\n"
+        f"cancelled_uncertain: {uncertain}\n"
         f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}{tail}"
     )
 
@@ -409,7 +413,7 @@ def _is_raw_git(command: str) -> bool:
     return False
 
 
-def run_command(workspace: str, command: str, cwd: str = ".") -> str:
+def run_command(workspace: str, command: str, cwd: str = ".", is_cancelled=None) -> str:
     """Run a shell command with a fixed repository-relative working directory.
 
     No `cd` needed and never `pwd`: pass e.g. cwd="apps/api". Absolute and
@@ -430,7 +434,7 @@ def run_command(workspace: str, command: str, cwd: str = ".") -> str:
     try:
         from app.sandbox.backend import run_command as _dispatch
 
-        res = _dispatch(workspace, command, cwd=cwd)
+        res = _dispatch(workspace, command, cwd=cwd, is_cancelled=is_cancelled)
     except _sandbox.SandboxBlockedError as exc:
         return f"ERROR: blocked: {exc}"
     except Exception as exc:
@@ -521,6 +525,7 @@ def execute_code(
     code: str,
     cwd: str = ".",
     timeout_seconds: int | None = None,
+    is_cancelled=None,
 ) -> str:
     """Run one bounded bash or python script inside the task workspace.
 
@@ -574,7 +579,7 @@ def execute_code(
     try:
         from app.sandbox.backend import run_command as _dispatch
 
-        res = _dispatch(workspace, command, cwd=cwd, timeout_s=timeout)
+        res = _dispatch(workspace, command, cwd=cwd, timeout_s=timeout, is_cancelled=is_cancelled)
     except _sandbox.SandboxBlockedError as exc:
         return f"ERROR: blocked: {exc}"
     except Exception as exc:
@@ -582,7 +587,8 @@ def execute_code(
     rendered = _format_command_result(res)
     label = (
         f"language: {lang}\n"
-        f"cancelled: false\n"
+        f"cancelled: {'true' if getattr(res, 'cancelled', False) else 'false'}\n"
+        f"cancelled_uncertain: {'true' if getattr(res, 'cancelled_uncertain', False) else 'false'}\n"
         f"truncated: {'true' if res.truncated else 'false'}\n"
         f"timeout_seconds: {timeout}\n"
     )
@@ -657,8 +663,8 @@ TOOL_SCHEMAS: list[dict] = [
     {"type": "function", "function": {"name": "search_code", "description": "Regex-search code under the repository root.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "include": {"type": "string", "default": ""}}, "required": ["pattern"]}}},
     {"type": "function", "function": {"name": "write_file", "description": "Create/overwrite a file." + _REL, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
     {"type": "function", "function": {"name": "edit_file", "description": "Exact-string edit of a file." + _REL, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}, "required": ["path", "old", "new"]}}},
-    {"type": "function", "function": {"name": "run_command", "description": "Run a shell command with a fixed repository-relative working directory (no cd needed, never pwd). Returns structured exit_code/stdout/stderr/cwd/duration_ms/timed_out; exit_code is authoritative.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string", "default": "."}}, "required": ["command"]}}},
-    {"type": "function", "function": {"name": "execute_code", "description": "Run ONE bounded bash or python script inside the sandbox workspace (same jail, env scrubbing, denylist, timeout and output caps as run_command). Use it to batch related steps that do not need a model decision between them: targeted rg search, bounded file inspection, a scoped edit, then a focused test, reporting a concise summary. Returns language/exit_code/stdout/stderr/duration_ms/timed_out/cancelled/truncated/timeout_seconds; output is head/tail capped. Never git/gh/ssh/curl-to-shell, never outside the workspace, never secrets. FixHub still owns commit, push and PR creation. Keep scripts small and targeted; use the individual tools when a separate result or decision is genuinely needed.", "parameters": {"type": "object", "properties": {"language": {"type": "string", "enum": ["bash", "python"]}, "code": {"type": "string"}, "timeout_seconds": {"type": "integer", "default": 60}, "working_directory": {"type": "string", "default": "."}}, "required": ["language", "code"]}}},
+    {"type": "function", "function": {"name": "run_command", "description": "Run a shell command with a fixed repository-relative working directory (no cd needed, never pwd).     Returns structured exit_code/stdout/stderr/cwd/duration_ms/timed_out/cancelled/cancelled_uncertain; exit_code is authoritative.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string", "default": "."}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "execute_code", "description": "Run ONE bounded bash or python script inside the sandbox workspace (same jail, env scrubbing, denylist, timeout and output caps as run_command). Use it to batch related steps that do not need a model decision between them: targeted rg search, bounded file inspection, a scoped edit, then a focused test, reporting a concise summary. Returns language/exit_code/stdout/stderr/duration_ms/timed_out/cancelled/cancelled_uncertain/truncated/timeout_seconds; output is head/tail capped. Never git/gh/ssh/curl-to-shell, never outside the workspace, never secrets. FixHub still owns commit, push and PR creation. Keep scripts small and targeted; use the individual tools when a separate result or decision is genuinely needed.", "parameters": {"type": "object", "properties": {"language": {"type": "string", "enum": ["bash", "python"]}, "code": {"type": "string"}, "timeout_seconds": {"type": "integer", "default": 60}, "working_directory": {"type": "string", "default": "."}}, "required": ["language", "code"]}}},
     {"type": "function", "function": {"name": "git_status", "description": "git status porcelain of the repository.", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "git_diff", "description": "Bounded git diff of the repository.", "parameters": {"type": "object", "properties": {}, "required": []}}},
 ]

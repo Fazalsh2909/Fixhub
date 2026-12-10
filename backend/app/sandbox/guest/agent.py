@@ -28,6 +28,7 @@ import socket
 import stat
 import struct
 import subprocess
+import threading
 
 PORT = 5000
 CAP_DEFAULT = 20_000
@@ -75,6 +76,24 @@ def _cap(text: str, cap: int) -> tuple[str, bool]:
     return text[:cap] + f"\n...[truncated {len(text) - cap} bytes]...", True
 
 
+# Running scripts by request id, so a separate `cancel` request can kill the
+# whole process group promptly. Only the matching request id is killed;
+# an unknown id is a no-op (never kills the agent itself). A cancel that
+# lands BEFORE its exec is registered is remembered (pending set), so the
+# exec kills its own process group as soon as it starts instead of running
+# to the full timeout. Entries are dropped on completion.
+_RUNNING: dict[str, subprocess.Popen] = {}
+_CANCEL_PENDING: set[str] = set()
+_RUNNING_LOCK = threading.Lock()
+
+
+def _kill_group(proc) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
 def _handle(req: dict, root: str) -> dict:
     op = req.get("op", "")
     cwd = req.get("cwd", ".") or "."
@@ -85,66 +104,74 @@ def _handle(req: dict, root: str) -> dict:
         run_dir = _resolve(root, cwd)
     except ValueError as exc:
         return {"req_id": req_id, "error": str(exc), "exit_code": 1}
-    if op == "exec":
-        argv = req.get("argv", [])
-        if not argv:
-            return {"req_id": req_id, "error": "argv required", "exit_code": 1}
+    if op == "cancel":
+        target = str(req.get("target_req_id", "") or "")
+        with _RUNNING_LOCK:
+            proc = _RUNNING.get(target)
+            if proc is None and target:
+                _CANCEL_PENDING.add(target)
+        if proc is not None:
+            try:
+                proc._fixhub_cancelled = True
+            except Exception:
+                pass
+            _kill_group(proc)
+        return {"req_id": req_id, "ok": True, "cancelled": proc is not None}
+    if op in ("exec", "exec_shell"):
+        if op == "exec":
+            argv = req.get("argv", [])
+            if not argv:
+                return {"req_id": req_id, "error": "argv required", "exit_code": 1}
+            popen_args, popen_kwargs = list(argv), {"shell": False}
+        else:
+            command = req.get("command", "")
+            if not command:
+                return {"req_id": req_id, "error": "command required", "exit_code": 1}
+            popen_args, popen_kwargs = command, {"shell": True}
         try:
             proc = subprocess.Popen(
-                list(argv),
+                popen_args,
                 cwd=run_dir if os.path.isdir(run_dir) else root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
+                **popen_kwargs,
             )
-            try:
-                out, err = proc.communicate(timeout=timeout)
-                timed_out = False
-                code = proc.returncode
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    pass
-                out, err = proc.communicate()
-                timed_out = True
-                code = None
         except OSError as exc:
             return {"req_id": req_id, "error": str(exc), "exit_code": 1}
-        s, t1 = _cap(out or "", cap // 2)
-        e, t2 = _cap(err or "", cap // 2)
-        return {"req_id": req_id, "exit_code": code, "stdout": s, "stderr": e,
-                "truncated": t1 or t2, "timed_out": timed_out, "cwd": cwd}
-    if op == "exec_shell":
-        command = req.get("command", "")
-        if not command:
-            return {"req_id": req_id, "error": "command required", "exit_code": 1}
+        my_id = str(req_id)
+        with _RUNNING_LOCK:
+            _RUNNING[my_id] = proc
+            pre_cancelled = my_id in _CANCEL_PENDING
+            if pre_cancelled:
+                _CANCEL_PENDING.discard(my_id)
+        if pre_cancelled:
+            # Cancel arrived before registration: kill it now, at once.
+            try:
+                proc._fixhub_cancelled = True
+            except Exception:
+                pass
+            _kill_group(proc)
         try:
-            proc = subprocess.Popen(
-                command, shell=True,
-                cwd=run_dir if os.path.isdir(run_dir) else root,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                start_new_session=True,
-            )
-            try:
-                out, err = proc.communicate(timeout=timeout)
-                timed_out = False
-                code = proc.returncode
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    pass
-                out, err = proc.communicate()
-                timed_out = True
-                code = None
-        except OSError as exc:
-            return {"req_id": req_id, "error": str(exc), "exit_code": 1}
+            out, err = proc.communicate(timeout=timeout)
+            timed_out, code = False, proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            out, err = proc.communicate()
+            timed_out, code = True, None
+        finally:
+            with _RUNNING_LOCK:
+                _RUNNING.pop(str(req_id), None)
+                _CANCEL_PENDING.discard(str(req_id))
+        cancelled_flag = bool(getattr(proc, "_fixhub_cancelled", False))
+        if cancelled_flag:
+            timed_out, code = False, None
         s, t1 = _cap(out or "", cap // 2)
         e, t2 = _cap(err or "", cap // 2)
         return {"req_id": req_id, "exit_code": code, "stdout": s, "stderr": e,
-                "truncated": t1 or t2, "timed_out": timed_out, "cwd": cwd}
+                "truncated": t1 or t2, "timed_out": timed_out,
+                "cancelled": cancelled_flag, "cwd": cwd}
     def _has_symlink_prefix(path: str) -> bool:
         # Any existing path component (or the target itself) that is a
         # symlink escapes lexical containment: refuse instead of following.
@@ -401,16 +428,21 @@ def main(root: str = "/workspace") -> None:
     srv.listen(16)
     while True:
         conn, _ = srv.accept()
+        # One request per connection, but each on its own thread, so a
+        # `cancel` request can land while a script thread is running.
+        threading.Thread(target=_serve_thread, args=(conn, root), daemon=True).start()
+
+
+def _serve_thread(conn, root: str) -> None:
+    try:
+        serve_once(conn, root)
+    except Exception:
+        pass
+    finally:
         try:
-            # One request per connection (simple + auditable).
-            serve_once(conn, root)
+            conn.close()
         except Exception:
             pass
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 if __name__ == "__main__":

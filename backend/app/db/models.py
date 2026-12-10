@@ -145,6 +145,14 @@ class Task(Base):
         DateTime(timezone=True), nullable=True
     )
     queue_job_id: Mapped[str] = mapped_column(String(128), default="")
+    # Worker-crash recovery fence (0017): a random token written at every
+    # claim and checked by every lease guard. A worker that lost its lease
+    # keeps an old token, so the new owner's claim fences it even though the
+    # row is RUNNING again and the old expiry is in the future. Empty = legacy
+    # row claimed before 0017 (lease checks fall back to expiry only).
+    claim_token: Mapped[str] = mapped_column(
+        String(64), default="", server_default=""
+    )
     # Queue lifecycle: when the row entered QUEUED (reset on every re-queue),
     # the last enqueue attempt, failed attempts since the last accepted
     # enqueue, and when automatic recovery last reported no progress.

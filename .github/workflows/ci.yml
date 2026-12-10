@@ -25,6 +25,30 @@ jobs:
       - name: Run tests
         working-directory: backend
         run: python -m pytest tests/ -q --ignore=tests/test_sandbox_firecracker.py
+      # POSIX-specific validation tests (test_execute_code.py /
+      # test_execute_code_validation.py) are gated on os.name=="posix" and
+      # must EXECUTE on this Linux runner, never silently skip: a wrong
+      # runner/OS would otherwise report green without running them.
+      # -p no:cacheprovider keeps the cache out of the check; --strict-
+      # markers is not used (it would reject unrelated markers).
+      - name: POSIX execute_code validation must run (no skips)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          if [ "$(python -c 'import os; print(os.name)')" != "posix" ]; then
+            echo "::error::expected a POSIX runner for the execute_code validation tests"
+            exit 1
+          fi
+          python -m pytest tests/test_execute_code.py tests/test_execute_code_validation.py tests/test_cancel_uncertain_safety.py -q -p no:cacheprovider -rs | tee /tmp/posix-validation.log
+          if grep -qiE " tests? skipped|, [0-9]+ skipped|SKIPPED \[" /tmp/posix-validation.log; then
+            echo "::error::POSIX validation tests were skipped on Linux; they must execute"
+            grep -iE "SKIPPED|skipped" /tmp/posix-validation.log || true
+            exit 1
+          fi
+          if grep -qE "(^|[^0-9])0 passed|no tests ran|errors? during collection" /tmp/posix-validation.log; then
+            echo "::error::no POSIX validation tests ran"
+            exit 1
+          fi
       - name: Sandbox unit tests (no KVM)
         working-directory: backend
         run: python -m pytest tests/test_sandbox_backend.py -q

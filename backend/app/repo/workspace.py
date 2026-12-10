@@ -73,6 +73,111 @@ def workspace_path(task_id: int | str) -> str:
     return os.path.join(root, f"task-{task_id}")
 
 
+# --- Workspace quarantine (cancellation-uncertain safety) -------------------
+# A cancelled/timed-out/transport-uncertain execution may leave an old
+# process able to modify its workspace. While termination or VM destruction
+# is not confirmed, the workspace is QUARANTINED: a durable marker file
+# (sibling of the workspace dir, so removing the dir can never remove the
+# marker) blocks create/clone/destroy until the owner destroys the VM /
+# confirms termination and releases the marker. Idempotent: repeated
+# quarantine/release calls are safe.
+_QUARANTINE_SUFFIX = ".quarantined.json"
+_TASK_DIR_RE = re.compile(r"task-(\d+)")
+
+
+def quarantine_path(task_id: int | str) -> str:
+    root = os.path.abspath(settings.WORKSPACE_ROOT)
+    return os.path.join(root, f"task-{task_id}{_QUARANTINE_SUFFIX}")
+
+
+def is_quarantined(task_id: int | str) -> bool:
+    return os.path.exists(quarantine_path(task_id))
+
+
+def quarantine_workspace(task_id: int | str, reason: str = "", *, kind: str = "active") -> str:
+    """Mark a task workspace unsafe for reuse. Returns the marker path.
+
+    `kind` is "active" for markers written while an execution may still be
+    alive, "stale" for markers written by finalizing a task that never
+    started (no execution resources). Operators can tell the two apart via
+    quarantine_info(); a stale marker releases as soon as cleanup confirms
+    no VM lives, an active one needs full destroy confirmation.
+    """
+    import json as _json
+
+    path = quarantine_path(task_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "task_id": str(task_id),
+        "reason": (reason or "cancellation uncertain")[:500],
+        "created_at": time.time(),
+        "kind": (kind or "active")[:32],
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _json.dump(payload, fh)
+    os.replace(tmp, path)
+    return path
+
+
+def quarantine_info(task_id: int | str) -> dict | None:
+    """Full marker payload {task_id, reason, created_at, kind} or None.
+
+    `kind` classifies the marker for operators: "active" (written during a
+    live run's recovery/cancel path) vs "stale" (written by a forced stop of
+    a task that never started). A stale marker can be released by simply
+    re-running cleanup once no VM lives; an active one needs the full
+    destroy-confirm sequence. Reads never raise.
+    """
+    try:
+        import json as _json
+
+        with open(quarantine_path(task_id), "r", encoding="utf-8") as fh:
+            data = _json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def quarantine_reason(task_id: int | str) -> str:
+    try:
+        import json as _json
+
+        with open(quarantine_path(task_id), "r", encoding="utf-8") as fh:
+            return str(_json.load(fh).get("reason", "") or "")
+    except Exception:
+        return ""
+
+
+def release_workspace_quarantine(task_id: int | str) -> bool:
+    """Release quarantine. ONLY call after termination/destruction confirmed."""
+    try:
+        os.remove(quarantine_path(task_id))
+    except OSError:
+        pass
+    return not os.path.exists(quarantine_path(task_id))
+
+
+def task_id_for_workspace_path(workspace: str) -> str | None:
+    """Last `task-<id>` component of a workspace path (agent copies nest
+    under `task-<id>/run-<r>`, so the LAST match is the owning task)."""
+    parts = [p for p in str(workspace or "").replace("\\", "/").split("/") if p]
+    for part in reversed(parts):
+        m = _TASK_DIR_RE.fullmatch(part)
+        if m:
+            return m.group(1)
+    return None
+
+
+def quarantine_for_workspace(workspace: str, reason: str = "") -> str | None:
+    task_id = task_id_for_workspace_path(workspace)
+    if task_id is None:
+        return None
+    return quarantine_workspace(task_id, reason)
+
+
 def _ensure_workspace_dir(path: str) -> None:
     """Create `path` with an explicit service-group directory mode.
 
@@ -91,22 +196,40 @@ def _ensure_workspace_dir(path: str) -> None:
 
 
 def create_workspace(task_id: int | str) -> str:
+    if is_quarantined(task_id):
+        raise WorkspaceError(
+            f"workspace for task {task_id} is quarantined "
+            f"({quarantine_reason(task_id) or 'cancellation uncertain'}); "
+            "refusing reuse until termination/destruction is confirmed"
+        )
     path = workspace_path(task_id)
     _ensure_workspace_dir(path)
     return path
 
 
-def destroy_workspace(task_id: int | str) -> None:
+def destroy_workspace(task_id: int | str) -> bool:
+    """Remove the workspace dir. Refuses (returns False) while quarantined:
+    a quarantined workspace is released only by cleanup code that first
+    confirmed process termination / VM destruction."""
+    if is_quarantined(task_id):
+        return False
     path = workspace_path(task_id)
     if os.path.isdir(path):
         try:
-            _rmtree(path)
+            return _rmtree(path)
         except Exception:
-            pass
+            return False
+    return True
 
 
 def clone_repo(source: str, task_id: int | str, branch: str = "") -> str:
     """Clone source (local path or URL) into a fresh task workspace. Returns path."""
+    if is_quarantined(task_id):
+        raise WorkspaceError(
+            f"workspace for task {task_id} is quarantined "
+            f"({quarantine_reason(task_id) or 'cancellation uncertain'}); "
+            "refusing reuse until termination/destruction is confirmed"
+        )
     path = workspace_path(task_id)
     if os.path.isdir(path) or os.path.exists(path):
         if not _rmtree(path):

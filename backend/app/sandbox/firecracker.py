@@ -47,6 +47,7 @@ import subprocess
 import tempfile as _tempfile
 import threading
 import time
+import uuid
 
 from app.sandbox import guest_agent as _guest
 from app.sandbox import images as _images
@@ -698,6 +699,51 @@ def _verify_cgroup_applied(*, jail_id: str, version: str, vcpu: int,
             )
 
 
+def vm_state_for_task(task_id: int) -> dict:
+    """Worker-crash recovery probe: what on-disk/in-memory VM state exists
+    for ONE task's canonical VM (and its agent/snapshot siblings).
+
+    Returns {"live_local": bool, "live_pid": int|None, "owner": dict|None,
+    "any_record": bool}. Evidence only — the caller decides. `live_pid` is a
+    firecracker pid that is alive right now. `any_record` is True when a jail
+    dir or owner record exists even if the pid is dead (the jail tree may
+    still need removal). Touches nothing belonging to any other task.
+    """
+    tid = int(task_id)
+    live_local = False
+    with _REG_LOCK:
+        if tid in _REG:
+            live_local = True
+        else:
+            for key in _REG:
+                if key >= agent_slot_base() and parent_task_id_for(key) == tid:
+                    live_local = True
+                    break
+    live_pid = None
+    try:
+        pid = _read_fc_pid(chroot_dir_for(tid))
+    except Exception:
+        pid = None
+    if pid and _pid_alive(pid):
+        live_pid = int(pid)
+    owner = None
+    try:
+        owner = _read_owner(tid)
+    except Exception:
+        owner = None
+    any_record = bool(
+        owner is not None
+        or live_pid is not None
+        or os.path.isdir(os.path.join(os.path.dirname(chroot_dir_for(tid))))
+    )
+    return {
+        "live_local": live_local,
+        "live_pid": live_pid,
+        "owner": owner,
+        "any_record": any_record,
+    }
+
+
 def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
     """Boot (or reuse) the task's microVM and sync the tokenless repo tree.
 
@@ -710,10 +756,69 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
     "crashed and reclaimable" without trusting its own memory.
     """
     task_id = int(task_id)
+    # Quarantine guard: a workspace whose termination is unconfirmed must
+    # never be (re)booted or handed to a guest while an old process may
+    # still write to it. The parent task that owns the quarantine blocks
+    # agent/snapshot VMs too.
+    fields = vm_id_fields(workspace)
+    _parent_q = fields[1] if fields else task_id
+    try:
+        from app.repo.workspace import is_quarantined as _is_q
+
+        if _is_q(_parent_q) or _is_q(task_id):
+            raise _host.SandboxBlockedError(
+                f"workspace is quarantined (cancellation uncertain); refusing VM boot "
+                f"for task {_parent_q} until termination/destruction is confirmed"
+            )
+    except _host.SandboxBlockedError:
+        raise
+    except Exception:
+        pass
     # The lease that protects this VM belongs to the task it serves, even when
     # the VM itself is a per-agent copy or the shared snapshot.
-    fields = vm_id_fields(workspace)
     parent_task_id = fields[1] if fields else task_id
+    # Worker-crash fence: a VM still owned by a DEAD process from THIS host
+    # must never be reused blindly by the worker that reclaimed the task.
+    # If such a VM exists, destroy it first and confirm; if confirmation
+    # fails, quarantine the parent workspace and refuse the boot. If the
+    # owner pid is alive, another worker may own it: refuse (never
+    # destroy a VM we do not own in this run).
+    _state = vm_state_for_task(int(parent_task_id))
+    _owner = _state.get("owner") or {}
+    _owner_pid = 0
+    try:
+        _owner_pid = int(_owner.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        _owner_pid = 0
+    _own_pid = os.getpid()
+    if _state["live_pid"] is not None:
+        raise _host.SandboxBlockedError(
+            f"previous VM for task {parent_task_id} is still running "
+            f"(firecracker pid {_state['live_pid']}); refusing to boot or "
+            "reuse its workspace until the stale VM is destroyed and "
+            "destruction is confirmed"
+        )
+    if _owner_pid and _owner_pid != _own_pid and _pid_alive(
+        _owner_pid, str(_owner.get("pid_start", "") or "")
+    ):
+        raise _host.SandboxBlockedError(
+            f"previous VM for task {parent_task_id} is owned by live pid "
+            f"{_owner_pid}; refusing reuse until that owner exits"
+        )
+    if _state["any_record"] and not _state["live_local"]:
+        # Dead-owner leftovers (jail tree / owner record) from a crashed
+        # worker: destroy and confirm before any boot reuses the jail.
+        if not destroy(int(task_id)):
+            try:
+                from app.repo.workspace import quarantine_workspace as _q
+
+                _q(int(parent_task_id), "stale VM destruction unconfirmed at boot")
+            except Exception:
+                pass
+            raise _host.SandboxBlockedError(
+                f"stale VM for task {parent_task_id} could not be confirmed "
+                "destroyed; workspace quarantined, refusing boot"
+            )
     reused: "_VM | None" = None
     with _REG_LOCK:
         existing = _REG.get(task_id)
@@ -1262,16 +1367,100 @@ def sync_repo_to_guest(*, task_id: int, workspace: str) -> None:
             pass
 
 
+def _quarantine_and_destroy(vm_key: int, reason: str) -> bool:
+    """Fail-closed response to unconfirmed termination.
+
+    Quarantines the owning task workspace (durable marker; blocks reuse)
+    and destroys this VM (plus sibling agent VMs of the same task).
+    Returns True only when the VM destruction was CONFIRMED (registry
+    entry gone AND no live firecracker pid). Idempotent: safe to retry;
+    quarantine is released only by `release_quarantine_after_destroy`
+    after confirmation.
+    """
+    vm_key = int(vm_key)
+    parent = parent_task_id_for(vm_key) or vm_key
+    if vm_key >= agent_slot_base() and parent is None:
+        parent = vm_key
+    try:
+        from app.repo.workspace import quarantine_workspace as _quarantine
+
+        _quarantine(parent, reason)
+    except Exception:
+        pass
+    destroyed = destroy(vm_key)
+    if vm_key != parent:
+        try:
+            destroyed = bool(destroy(parent)) and bool(destroyed)
+        except Exception:
+            destroyed = False
+    try:
+        destroy_agent_vms(parent)
+    except Exception:
+        pass
+    return bool(destroyed)
+
+
+def release_quarantine_after_destroy(task_id: int) -> bool:
+    """Release quarantine ONLY when no live VM for the task remains.
+
+    Checks the in-memory registry and, for on-disk orphans, the jail pid
+    file. Returns True when released (or not quarantined)."""
+    tid = int(task_id)
+    live = False
+    with _REG_LOCK:
+        if tid in _REG:
+            live = True
+        else:
+            for key in _REG:
+                if key >= agent_slot_base() and parent_task_id_for(key) == tid:
+                    live = True
+                    break
+    if not live:
+        # On-disk orphan: a live firecracker pid means still unsafe.
+        try:
+            pid = _read_fc_pid(chroot_dir_for(tid))
+        except Exception:
+            pid = None
+        if pid and _pid_alive(pid):
+            live = True
+    if live:
+        return False
+    try:
+        from app.repo.workspace import release_workspace_quarantine as _release
+
+        return bool(_release(tid))
+    except Exception:
+        return False
+
+
 def exec_in_guest(
     task_id: int,
     *,
     command: str,
     cwd: str = ".",
     timeout_s: int | None = None,
+    is_cancelled=None,
 ) -> dict:
     """Execute one shell command in the task VM. Raises SandboxBlockedError on failure."""
     from app.config import settings as _settings
 
+    # Quarantine guard: never run a new exec in a workspace whose prior
+    # termination is unconfirmed. Uses the workspace of the canonical task
+    # when resolvable; vm_id_fields covers agent/snapshot keys too.
+    try:
+        from app.repo.workspace import is_quarantined as _is_q2
+
+        _fq = vm_id_fields(os.path.join(str(_settings.WORKSPACE_ROOT), f"task-{task_id}"))
+        _pq = _fq[1] if _fq else int(task_id)
+        if _is_q2(_pq):
+            raise _host.SandboxBlockedError(
+                "workspace is quarantined (cancellation uncertain); "
+                "refusing exec until termination/destruction is confirmed"
+            )
+    except _host.SandboxBlockedError:
+        raise
+    except Exception:
+        pass
     with _REG_LOCK:
         vm = _REG.get(int(task_id))
     if vm is None or not vm.ready:
@@ -1293,31 +1482,143 @@ def exec_in_guest(
     client = _guest.VsockClient(uds_path=os.path.join(vm.chroot_dir, "v.sock"), port=_GUEST_AGENT_PORT)
     _touch_owner(vm.task_id)
     started = time.monotonic()
+    # Cooperative cancellation: the blocking exec call owns one vsock
+    # connection; a watcher thread polls the caller's cancel check and, on
+    # cancel, sends a `cancel` op on a SECOND connection naming this
+    # request id. The guest kills only that process group, so the exec
+    # call returns promptly (flagged cancelled) instead of running to the
+    # full wall timeout. The guest-side timeout and host denylist/cwd
+    # checks above are unchanged. A watcher send failure never masks the
+    # exec result; the exec call's own transport timeout still bounds it.
+    req_id = uuid.uuid4().hex
+    stop_watch = threading.Event()
+    cancel_hint = {"sent": False}
+
+    def _cancel_watcher() -> None:
+        if is_cancelled is None:
+            return
+        while not stop_watch.wait(0.25):
+            try:
+                if is_cancelled():
+                    break
+            except Exception:
+                return
+        else:
+            return
+        if stop_watch.is_set() or cancel_hint["sent"]:
+            return
+        cancel_hint["sent"] = True
+        try:
+            cclient = _guest.VsockClient(
+                uds_path=os.path.join(vm.chroot_dir, "v.sock"), port=_GUEST_AGENT_PORT
+            )
+            cclient.call(
+                _guest.build_request(op="cancel", cwd=cwd or ".", timeout_s=5,
+                                     req_id=uuid.uuid4().hex, target_req_id=req_id),
+                timeout_s=10,
+            )
+        except Exception:
+            pass
+
+    watcher: threading.Thread | None = None
+    if is_cancelled is not None:
+        watcher = threading.Thread(target=_cancel_watcher, daemon=True)
+        watcher.start()
     try:
         resp = client.call(
             _guest.build_request(
                 op="exec_shell", cwd=cwd or ".", command=command,
                 timeout_s=timeout,
                 cap_bytes=_settings.TOOL_OUTPUT_MAX_BYTES,
+                req_id=req_id,
             ),
             timeout_s=timeout + 10,
         )
     except Exception as exc:
-        raise _host.SandboxBlockedError(f"guest exec transport failed: {exc}")
+        # Transport failure: we cannot know whether the guest process is
+        # still running. NEVER report a confirmed cancellation from a
+        # watcher hint -- `"sent"` only proves a cancel request was
+        # attempted, not that the guest received it or killed the group.
+        # If a cancel was requested (watcher fired, or the caller still
+        # wants cancellation), the outcome is cancellation UNCERTAIN:
+        # `cancelled=False`, `cancelled_uncertain=True`, and the workspace
+        # is quarantined + the VM destroyed by the caller-facing path
+        # below, so no old guest process can later modify a reused tree.
+        stop_watch.set()
+        if watcher is not None:
+            watcher.join(timeout=10.0)
+        cancel_requested = bool(cancel_hint.get("sent"))
+        if not cancel_requested and is_cancelled is not None:
+            try:
+                cancel_requested = bool(is_cancelled())
+            except Exception:
+                cancel_requested = False
+        if cancel_requested:
+            _quarantine_and_destroy(task_id, f"guest exec transport failed: {exc}")
+            return {
+                "exit_code": None,
+                "stdout": "",
+                "stderr": (
+                    "[CANCELLED_UNCERTAIN] guest exec transport failed; "
+                    "termination not confirmed, workspace quarantined "
+                    "and VM destroyed: " + str(exc)
+                ),
+                "truncated": True,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "timed_out": False,
+                "cancelled": False,
+                "cancelled_uncertain": True,
+                "cwd": cwd or ".",
+            }
+        # No cancel was requested, but the guest died mid-exec. The old
+        # process may still be running with workspace writes pending, so
+        # this is uncertain too: quarantine + destroy, surface honestly.
+        _quarantine_and_destroy(task_id, f"guest exec transport failed: {exc}")
+        return {
+            "exit_code": None,
+            "stdout": "",
+            "stderr": (
+                "[CANCELLED_UNCERTAIN] guest unreachable during exec; "
+                "workspace quarantined and VM destroyed: " + str(exc)
+            ),
+            "truncated": True,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "timed_out": False,
+            "cancelled": False,
+            "cancelled_uncertain": True,
+            "cwd": cwd or ".",
+        }
+    finally:
+        stop_watch.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
     duration_ms = int((time.monotonic() - started) * 1000)
     # Redact host-registered secrets from guest output (defense in depth;
     # the guest should never have seen them in the first place).
     stdout = _host.redact(str(resp.get("stdout", "")))
     stderr = _host.redact(str(resp.get("stderr", "")))
     exit_code = resp.get("exit_code")
-    timed_out = bool(resp.get("timed_out", exit_code is None))
+    cancelled = bool(resp.get("cancelled", False))
+    timed_out = bool(resp.get("timed_out", exit_code is None)) and not cancelled
+    if cancelled:
+        exit_code = None
+        stderr = (stderr + "\n[CANCELLED]") if stderr else "[CANCELLED]"
+    elif timed_out and is_cancelled is not None:
+        # Guest reports a wall timeout but the caller also requested
+        # cancellation: if the cancel arrived after the guest timeout,
+        # the guest DID confirm termination (`timed_out` + process gone),
+        # so this is a confirmed timed-out kill, not uncertain. Only a
+        # missing response is uncertain (handled above).
+        pass
     return {
         "exit_code": exit_code,
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": bool(resp.get("truncated", False)),
+        "truncated": bool(resp.get("truncated", False)) or cancelled,
         "duration_ms": resp.get("duration_ms", duration_ms),
         "timed_out": timed_out,
+        "cancelled": cancelled,
+        "cancelled_uncertain": False,
         "cwd": cwd or ".",
     }
 
@@ -1826,17 +2127,22 @@ def _remove_jail_tree(task_id: int, jail_id: str) -> None:
             pass
 
 
-def destroy(task_id: int) -> None:
+def destroy(task_id: int) -> bool:
     """Halt the VM, kill its processes, remove jail/netns. Never raises.
 
+    Returns True only when destruction is CONFIRMED: no registry entry
+    remains and no firecracker pid for this jail is still alive.
     Ownership invariant: call only from the owning worker (normal path) or
     from destroy_orphans() AFTER _owner_reclaimable() proves the owner is
     dead/stale on THIS host. destroy() itself performs no ownership check —
     it is the reaper's gate, not this function's, that protects live VMs.
+    Callers that hold quarantine markers must release them only on True.
     """
     task_id = int(task_id)
     with _REG_LOCK:
         vm = _REG.pop(task_id, None)
+    _pid_to_confirm: int | None = None
+    _jailer_ref = None
     try:
         if vm is not None:
             try:
@@ -1845,6 +2151,8 @@ def destroy(task_id: int) -> None:
                 pass
             time.sleep(0.5)
             pid = vm.firecracker_pid or _read_fc_pid(vm.chroot_dir)
+            _pid_to_confirm = pid
+            _jailer_ref = vm.jailer_proc
             _kill_pid(pid)
             try:
                 proc = vm.jailer_proc
@@ -1857,7 +2165,8 @@ def destroy(task_id: int) -> None:
         else:
             # Orphan path (worker crashed before registry): best-effort by dir.
             try:
-                _kill_pid(_read_fc_pid(chroot_dir_for(task_id)))
+                _pid_to_confirm = _read_fc_pid(chroot_dir_for(task_id))
+                _kill_pid(_pid_to_confirm)
             except Exception:
                 pass
             _kill_task_procs(jail_id_for(task_id))
@@ -1879,6 +2188,21 @@ def destroy(task_id: int) -> None:
             _net.destroy_isolation(task_id)
         except Exception:
             pass
+    # Confirmation (after cleanup attempts): registry entry gone AND no
+    # firecracker pid / jailer process still alive. A pid file removed by
+    # jail-tree cleanup is NOT evidence of death, so the pid captured above
+    # (before the kill) is what gets checked here.
+    with _REG_LOCK:
+        if task_id in _REG:
+            return False
+    try:
+        if _jailer_ref is not None and _jailer_ref.poll() is None:
+            return False
+    except Exception:
+        return False
+    if _pid_to_confirm and _pid_alive(_pid_to_confirm):
+        return False
+    return True
 
 
 def destroy_agent_vms(task_id: int) -> int:
@@ -2174,14 +2498,15 @@ class FirecrackerBackend:
             return vm
         return provision(task_id, workspace)
 
-    def run_command(self, workspace: str, command: str, timeout_s=None, cwd="."):
+    def run_command(self, workspace: str, command: str, timeout_s=None, cwd=".", is_cancelled=None):
         from app.sandbox.backend import ExecResult as _ExecResult
 
         if not workspace or not os.path.isdir(workspace):
             raise _host.SandboxBlockedError("sandbox unavailable: workspace does not exist")
         vm = self._ensure_vm(workspace)
         out = exec_in_guest(
-            vm.task_id, command=command, cwd=cwd or ".", timeout_s=timeout_s
+            vm.task_id, command=command, cwd=cwd or ".", timeout_s=timeout_s,
+            is_cancelled=is_cancelled,
         )
         return _ExecResult(
             exit_code=out["exit_code"],
@@ -2190,6 +2515,8 @@ class FirecrackerBackend:
             truncated=out["truncated"],
             duration_ms=out["duration_ms"],
             timed_out=out["timed_out"],
+            cancelled=bool(out.get("cancelled", False)),
+            cancelled_uncertain=bool(out.get("cancelled_uncertain", False)),
             cwd=out["cwd"],
         )
 

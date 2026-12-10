@@ -26,6 +26,12 @@ class ExecResult:
     truncated: bool = False
     duration_ms: int = 0
     timed_out: bool = False
+    cancelled: bool = False
+    # True only when cancellation/timeout was requested but termination was
+    # NOT confirmed (guest unreachable, transport failure, kill failure).
+    # Such a result is never `cancelled=True`: the caller must destroy the
+    # VM / quarantine the workspace before any reuse.
+    cancelled_uncertain: bool = False
     cwd: str = "."
     returncode: int | None = None
 
@@ -50,6 +56,7 @@ class SandboxBackend(ABC):
         command: str,
         timeout_s: int | None = None,
         cwd: str = ".",
+        is_cancelled=None,
     ) -> ExecResult:
         raise NotImplementedError
 
@@ -89,8 +96,9 @@ def run_command(
     command: str,
     timeout_s: int | None = None,
     cwd: str = ".",
+    is_cancelled=None,
 ) -> ExecResult:
     """Dispatch to the active backend. No host fallback on failure."""
     return get_backend().run_command(
-        workspace, command, timeout_s=timeout_s, cwd=cwd
+        workspace, command, timeout_s=timeout_s, cwd=cwd, is_cancelled=is_cancelled
     )

@@ -82,6 +82,8 @@ _SCHEMA_PATCHES = {
         ("claimed_at", "TIMESTAMP"),
         ("lease_expires_at", "TIMESTAMP"),
         ("queue_job_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+        # 0017: worker-crash recovery fence token (written per claim).
+        ("claim_token", "VARCHAR(64) NOT NULL DEFAULT ''"),
         # 0014: queue lifecycle (wait clock, attempt backoff, stuck report).
         ("queued_at", "TIMESTAMP"),
         ("queue_attempt_at", "TIMESTAMP"),

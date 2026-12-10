@@ -164,18 +164,22 @@ def _enrich_ci_logs(
         return ""
 
 
-def _destroy_vm_resources(task_id: int) -> None:
+def _destroy_vm_resources(task_id: int) -> bool:
     """Phase 5: halt the task microVM + release jail/netns/overlay. Never raises.
 
     Called on EVERY terminal path (alongside workspace removal) so a worker
     interruption or lease loss can never leave an uncontrolled VM running.
+    Returns True only when destruction was CONFIRMED for the canonical VM
+    (registry gone AND no live firecracker pid). Agent VMs are best-effort
+    here; quarantine release re-checks them separately.
     """
+    confirmed = True
     try:
         from app.sandbox import firecracker as _fc
 
-        _fc.destroy(int(task_id))
+        confirmed = bool(_fc.destroy(int(task_id)))
     except Exception:
-        pass
+        confirmed = False
     # Multi-agent: snapshot and agent-copy VMs are separate jails. A task that
     # finished (or failed) must leave none of them running.
     try:
@@ -184,6 +188,7 @@ def _destroy_vm_resources(task_id: int) -> None:
         _fc.destroy_agent_vms(int(task_id))
     except Exception:
         pass
+    return confirmed
 
 
 def _cleanup(task_id: int) -> None:
@@ -192,9 +197,22 @@ def _cleanup(task_id: int) -> None:
     Skipped when WORKSPACE_KEEP=1 for debugging. Never raises.
     Phase 5: VM resources are ALWAYS destroyed even when the workspace is kept
     (a kept host directory must never imply a kept live VM).
+
+    Quarantine invariant: a quarantined workspace is NEVER deleted or
+    released before VM destruction is confirmed. Order for a quarantined
+    task: destroy VMs (confirm) -> release quarantine -> delete workspace.
+    If confirmation fails the marker and the directory stay, so no agent,
+    clone, or VM can reuse the tree while an old process may still write.
+    Idempotent under retries.
     """
+    tid = int(task_id)
+    quarantined = False
     try:
-        _destroy_vm_resources(int(task_id))
+        quarantined = bool(_ws.is_quarantined(tid))
+    except Exception:
+        quarantined = True
+    try:
+        _destroy_vm_resources(tid)
     except Exception:
         pass
     # Multi-agent: agent copies and read-only snapshots are disposable and live
@@ -202,9 +220,22 @@ def _cleanup(task_id: int) -> None:
     try:
         from app.workspaces import manager as _ws_manager
 
-        _ws_manager.cleanup_task(int(task_id))
+        _ws_manager.cleanup_task(tid)
     except Exception:
         pass
+    if quarantined:
+        # Release ONLY on confirmed destruction (no live VM of any kind).
+        released = False
+        try:
+            from app.sandbox import firecracker as _fc
+
+            released = bool(_fc.release_quarantine_after_destroy(tid))
+        except Exception:
+            released = False
+        if not released:
+            # Still unsafe: keep BOTH the marker and the directory. A retry
+            # of _cleanup re-runs this whole sequence idempotently.
+            return
     if settings.WORKSPACE_KEEP:
         return
     try:
@@ -214,13 +245,32 @@ def _cleanup(task_id: int) -> None:
 
 
 def cleanup_task_workspace(task_id: int) -> bool:
-    """Manual wipe for one task workspace. Returns True if something was removed."""
+    """Manual wipe for one task workspace. Returns True if something was removed.
+
+    A quarantined workspace is refused (returns False) until VM destruction
+    is confirmed; the dir and marker stay in place for the retry path.
+    """
     import os
 
     try:
         _destroy_vm_resources(int(task_id))
     except Exception:
         pass
+    # Quarantine gate runs AFTER the destroy attempt: release only when
+    # confirmed, then (and only then) delete the directory.
+    try:
+        if _ws.is_quarantined(task_id):
+            released = False
+            try:
+                from app.sandbox import firecracker as _fc
+
+                released = bool(_fc.release_quarantine_after_destroy(int(task_id)))
+            except Exception:
+                released = False
+            if not released:
+                return False
+    except Exception:
+        return False
     path = _ws.workspace_path(task_id)
     existed = os.path.isdir(path)
     _ws.destroy_workspace(task_id)
@@ -915,7 +965,7 @@ def _publish_task(
     return {"status": "AWAITING_CI", "branch": pub["branch"], "pr": pub["pr_url"]}
 
 
-def _renew_lease(db, task_id: int) -> bool:
+def _renew_lease(db, task_id: int, *, claim_token: str = "") -> bool:
     """Phase 4.5 heartbeat: extend a live RUNNING lease. Returns False when
     the task is no longer ours (reaped/completed) — callers must stop work."""
     from datetime import timedelta
@@ -924,21 +974,22 @@ def _renew_lease(db, task_id: int) -> bool:
     from app.db.database import utcnow
 
     now = utcnow()
-    rows = (
-        db.query(Task)
-        .filter(
+    q = db.query(Task).filter(
             Task.id == task_id,
             Task.status == "RUNNING",
             Task.lease_expires_at.isnot(None),
             Task.lease_expires_at >= now,
         )
-        .update(
-            {
-                "lease_expires_at": now + timedelta(seconds=settings.TASK_LEASE_S),
-                "updated_at": now,
-            },
-            synchronize_session=False,
-        )
+    if claim_token:
+        # 0017 fence: a superseded worker (old token) must not extend the new
+        # owner's lease, and a renewal that matches no row returns False.
+        q = q.filter(Task.claim_token == claim_token)
+    rows = q.update(
+        {
+            "lease_expires_at": now + timedelta(seconds=settings.TASK_LEASE_S),
+            "updated_at": now,
+        },
+        synchronize_session=False,
     )
     return rows == 1
 
@@ -964,7 +1015,16 @@ def _holds_lease(db, task: Task) -> bool:
         from datetime import timezone
 
         exp = exp.replace(tzinfo=timezone.utc)
-    return exp >= utcnow() and bool(task.claimed_by)
+    if not (exp >= utcnow() and bool(task.claimed_by)):
+        return False
+    # 0017 fence: when both sides carry a token, they must match. A stale
+    # worker holds the previous claim's token and is fenced here even though
+    # the row is RUNNING again under the new owner with a future expiry.
+    mine = str(getattr(task, "claim_token", "") or "")
+    theirs = str(getattr(task, "_expected_claim_token", "") or "")
+    if mine and theirs and mine != theirs:
+        return False
+    return True
 
 
 def _cancel_flag(task_id: int):
@@ -1115,6 +1175,40 @@ def claim_task(
         db.rollback()
         return None
     lease_until = now + timedelta(seconds=settings.TASK_LEASE_S)
+    # Worker-crash fence token (0017): every claim writes a fresh random
+    # token. Guards built from it fail a worker that lost its lease even
+    # after a new owner re-claimed the row (the row is RUNNING again with a
+    # future expiry, so expiry alone would let the stale worker pass).
+    import uuid as _uuid
+
+    claim_token = _uuid.uuid4().hex
+    #
+    # Whether this claim RECLAIMS an expired RUNNING lease (a possible
+    # crashed predecessor) is decided BEFORE the update, and carried back
+    # to the caller on the returned row as `reclaim_via_expired_lease`
+    # (transient attribute, not a column). The run path uses it to run
+    # workspace recovery before any clone/boot.
+    prev_status = str(row.status or "")
+    prev_token = str(getattr(row, "claim_token", "") or "")
+    _prev_exp = getattr(row, "lease_expires_at", None)
+    _prev_expired = False
+    if prev_status == "RUNNING" and _prev_exp is not None:
+        try:
+            _exp = _prev_exp
+            _now_cmp = now.replace(tzinfo=None) if _exp.tzinfo is None else now
+            _exp_cmp = _exp.replace(tzinfo=None) if _exp.tzinfo is not None else _exp
+            _prev_expired = _exp_cmp < _now_cmp
+        except TypeError:
+            _prev_expired = False
+    reclaim = prev_status == "RUNNING" and (
+        _prev_expired or _prev_exp is None
+    )
+    if prev_status == "QUEUED" and prev_token:
+        # The stale sweep (main._sweep_stale_running_tasks) returns an
+        # expired RUNNING row to QUEUED and clears claimed_by/lease but
+        # leaves the token. A QUEUED row still carrying a token was claimed
+        # before, so a predecessor may have died mid-execution: reclaim.
+        reclaim = True
     claimable = or_(
         Task.status == "QUEUED",
         and_(
@@ -1133,6 +1227,7 @@ def claim_task(
                 "claimed_by": worker_id[:64],
                 "claimed_at": now,
                 "lease_expires_at": lease_until,
+                "claim_token": claim_token,
                 "queue_job_id": (job_id or "")[:128],
                 "updated_at": now,
             },
@@ -1144,7 +1239,14 @@ def claim_task(
         db.rollback()
         return None
     db.expire_all()
-    return db.query(Task).filter(Task.id == task_id).first()
+    claimed_row = db.query(Task).filter(Task.id == task_id).first()
+    if claimed_row is not None:
+        # Transient (not a column): tells run_task_inline this claim adopted
+        # a RUNNING row whose lease had expired (or had none), i.e. a
+        # predecessor worker may have died mid-execution.
+        claimed_row.reclaim_via_expired_lease = bool(reclaim)
+        claimed_row.claim_token = claim_token
+    return claimed_row
 
 
 # --- Stop (Stop button) ----------------------------------------------------
@@ -1269,7 +1371,38 @@ def _finalize_stopped_task(db, task: Task, *, at: str) -> bool:
 
     Preserves history, logs and artifacts: it records one CANCELLED event and
     cleans up the workspace and sandbox resources, nothing more.
+
+    Forced-stop quarantine invariant: this runs when the worker did not end
+    the run itself (grace + force wait exhausted), so termination is NOT
+    confirmed. The workspace is quarantined BEFORE the CANCELLED event and
+    cleanup: _cleanup then destroys the VM, releases the marker only on
+    confirmed destruction, and deletes the directory last. Without this a
+    forced stop could delete a tree an old guest process still writes to.
     """
+    try:
+        has_resources = _task_has_execution_resources(int(task.id))
+    except Exception:
+        has_resources = True
+    if has_resources:
+        # VERIFIED active/uncertain execution: quarantine before cleanup so a
+        # forced stop can never delete a tree an old guest still writes to.
+        try:
+            _ws.quarantine_workspace(
+                int(task.id), f"forced stop at {at}: termination unconfirmed", kind="active"
+            )
+        except Exception:
+            pass
+    else:
+        # Never started: no execution resources exist. A stale marker (if an
+        # older forced stop wrote one) is classified stale; cleanup releases
+        # it as soon as no VM lives, with no destroy-confirm theatre.
+        try:
+            if _ws.is_quarantined(int(task.id)):
+                _ws.quarantine_workspace(
+                    int(task.id), f"finalized without resources at {at}", kind="stale"
+                )
+        except Exception:
+            pass
     moved = cas_status(
         db,
         int(task.id),
@@ -1279,8 +1412,14 @@ def _finalize_stopped_task(db, task: Task, *, at: str) -> bool:
         cancel_requested=1,
     )
     if not moved:
+        # Someone else finalized it (or it never started). Cleanup is still
+        # safe: it re-confirms destruction before releasing quarantine.
+        try:
+            _cleanup(int(task.id))
+        except Exception:
+            pass
         return False
-    _event(db, int(task.id), "CANCELLED", {"at": at, "reason": "stopped_by_user"})
+    _event(db, int(task.id), "CANCELLED", {"at": at, "reason": "stopped_by_user", "had_resources": bool(has_resources)})
     db.commit()
     _cleanup(int(task.id))
     return True
@@ -1663,7 +1802,21 @@ def _record_llm_usage(
             pass
 
 
-def _lease_guard_for(db, task_id: int):
+def _expected_token_for(task) -> str:
+    """The claim token this worker believes it owns for a task row.
+
+    `claim_task` stamps the returned row; direct-_TASK constructions in tests
+    may carry a plain claim_token. Falls back to the row's own token so
+    _holds_lease keeps its old meaning for token-less callers.
+    """
+    return str(
+        getattr(task, "_expected_claim_token", "")
+        or getattr(task, "claim_token", "")
+        or ""
+    )
+
+
+def _lease_guard_for(db, task_id: int, *, claim_token: str = ""):
     """Final hardening: fresh-session lease ownership check for the agent loop.
 
     Uses a short-lived session (never the long-lived run session) so a reap
@@ -1681,6 +1834,8 @@ def _lease_guard_for(db, task_id: int):
                 if row is None or row.status != "RUNNING":
                     return False
                 exp = row.lease_expires_at
+                if claim_token and str(getattr(row, "claim_token", "") or "") != claim_token:
+                    return False  # 0017 fence, checked before the legacy path
                 if exp is None:
                     return True  # legacy/sync execution without a lease
                 if exp.tzinfo is None:
@@ -1775,7 +1930,19 @@ def _run_agent_tracked(db, task: Task, scope: _LLMScope, **kwargs):
 
 
 def _fail_lease_lost(db, task: Task, *, at: str) -> dict:
-    """Final hardening: terminal failure for a fenced worker. No side effects."""
+    """Final hardening: terminal failure for a fenced worker. No side effects.
+
+    CRITICAL SAFETY: this worker was fenced, so its last tool may STILL be
+    running in the guest (the loop stops after the tool returns, but the
+    tool itself may have outlived the fence). Quarantine the workspace
+    BEFORE cleanup: cleanup destroys the VM, releases the marker only on
+    confirmed destruction, and deletes the directory last. A fenced worker
+    must never leave a reusable workspace behind.
+    """
+    try:
+        _ws.quarantine_workspace(int(task.id), f"lease lost {at}: termination unconfirmed")
+    except Exception:
+        pass
     _set(
         db,
         task,
@@ -1783,9 +1950,144 @@ def _fail_lease_lost(db, task: Task, *, at: str) -> dict:
         error=f"lease lost {at}; worker fenced before side effects"[:1000],
     )
     _event(db, task.id, "LEASE_LOST", {"at": at})
+    _event(db, task.id, "WORKSPACE_QUARANTINED", {"at": at, "reason": "lease_lost"})
     db.commit()
     _cleanup(task.id)
     return {"status": "FAILED", "error": task.error, "lease_lost": True}
+
+
+def _task_has_execution_resources(task_id: int) -> bool:
+    """True when the task may own live execution resources (VM or guest work).
+
+    Cheap and safe to call anywhere: a task that was QUEUED and never claimed
+    (no claimed_by, no lease, no claim token) has run nothing, so stopping it
+    needs no VM destruction and no quarantine.
+    """
+    from app.db.database import SessionLocal as _SL
+    from app.db.models import Task as _T
+
+    s = _SL()
+    try:
+        row = s.query(_T).filter(_T.id == int(task_id)).first()
+        if row is None:
+            return False
+        return bool(
+            getattr(row, "claimed_by", "")
+            or getattr(row, "lease_expires_at", None) is not None
+            or str(getattr(row, "claim_token", "") or "")
+            or str(getattr(row, "status", "") or "") == "RUNNING"
+        )
+    except Exception:
+        return True  # unknown => assume resources may exist (fail closed)
+    finally:
+        s.close()
+
+
+def _recover_predecessor(db, task: Task) -> dict:
+    """Worker-crash recovery gate, run after claim and before clone/boot.
+
+    A reclaim of an expired RUNNING lease means a predecessor worker may
+    have died mid-execution with a VM and guest process still alive. Before
+    this worker may clone, boot, or execute anything:
+
+    1. record WORKER_LOST + LEASE_EXPIRED + RECOVERY_STARTED;
+    2. probe this task's VM state (canonical + agent siblings);
+    3. if a previous VM exists, quarantine the workspace FIRST, then
+       destroy it (only this task's VMs), and release the quarantine only
+       on confirmed destruction (see _cleanup's quarantine order);
+    4. if destruction cannot be confirmed, leave the marker in place and
+       return {"blocked": True, ...} — the caller must not proceed. Never
+       reports a safe recovery while the old execution may still run.
+
+    Idempotent: a second run finds no VM (or the same marker), re-confirms,
+    and either releases or stays blocked. Never touches another task's VM:
+    every firecracker call is keyed by this task id or its derived agent
+    keys, and vm_state_for_task only reads this task's jail.
+    """
+    tid = int(task.id)
+    _event(db, tid, "WORKER_LOST", {"reason": "lease_expired_reclaim", "by": str(getattr(task, "claimed_by", "") or "")[:64]})
+    _event(db, tid, "LEASE_EXPIRED", {"reason": "reclaim_after_expiry"})
+    _event(db, tid, "RECOVERY_STARTED", {"task_id": tid})
+    db.commit()
+    state: dict = {"live_local": False, "live_pid": None, "owner": None, "any_record": False}
+    backend_name = ""
+    try:
+        from app.sandbox.backend import active_backend_name as _abn
+
+        backend_name = str(_abn() or "")
+    except Exception:
+        backend_name = ""
+    if backend_name == "firecracker":
+        try:
+            from app.sandbox import firecracker as _fc
+
+            state = _fc.vm_state_for_task(tid)
+        except Exception as exc:
+            state = {"live_local": False, "live_pid": None, "owner": None, "any_record": True, "probe_error": str(exc)[:200]}
+    owner = state.get("owner") or {}
+    _event(
+        db,
+        tid,
+        "PREVIOUS_VM_FOUND" if state.get("any_record") else "PREVIOUS_VM_NONE",
+        {
+            "live_local": bool(state.get("live_local")),
+            "live_pid": state.get("live_pid"),
+            "owner_pid": owner.get("pid"),
+            "owner_worker": str(owner.get("worker", "") or "")[:64],
+            "backend": backend_name,
+        },
+    )
+    db.commit()
+    if not state.get("any_record"):
+        _event(db, tid, "RECOVERY_SAFE", {"reason": "no_previous_vm", "backend": backend_name})
+        db.commit()
+        return {"blocked": False, "vm_found": False, "confirmed": True}
+    # A previous VM may exist: quarantine FIRST, then destroy.
+    try:
+        _ws.quarantine_workspace(tid, "worker lost: predecessor VM termination unconfirmed")
+    except Exception:
+        pass
+    _event(db, tid, "WORKSPACE_QUARANTINED", {"reason": "predecessor_vm_unconfirmed", "at": "recovery"})
+    db.commit()
+    confirmed = False
+    detail = ""
+    if backend_name == "firecracker":
+        try:
+            from app.sandbox import firecracker as _fc
+
+            confirmed = bool(_fc.destroy(tid))
+            try:
+                _fc.destroy_agent_vms(tid)
+            except Exception:
+                pass
+            if confirmed:
+                try:
+                    confirmed = bool(_fc.release_quarantine_after_destroy(tid))
+                except Exception:
+                    confirmed = False
+        except Exception as exc:
+            detail = str(exc)[:200]
+    else:
+        # Host backend: no VM exists, but host processes from the crashed
+        # worker cannot be proven dead from here. Stay quarantined and let
+        # the caller's BLOCKED path surface it; an operator retries recovery
+        # (idempotent) once the host is known clean.
+        detail = "host backend: predecessor process state unprovable"
+    if confirmed:
+        _event(db, tid, "VM_DESTROY_CONFIRMED", {"at": "recovery"})
+        _event(db, tid, "WORKSPACE_RELEASED", {"at": "recovery", "after": "vm_destroy_confirmed"})
+        db.commit()
+        # The recovered workspace is released only now; a fresh clone follows.
+        try:
+            _ws.destroy_workspace(tid)
+        except Exception:
+            pass
+        _event(db, tid, "RECOVERY_SAFE", {"reason": "predecessor_destroyed", "backend": backend_name})
+        db.commit()
+        return {"blocked": False, "vm_found": True, "confirmed": True}
+    _event(db, tid, "VM_DESTROY_UNCERTAIN", {"at": "recovery", "backend": backend_name, "detail": detail[:200]})
+    db.commit()
+    return {"blocked": True, "vm_found": True, "confirmed": False, "detail": detail}
 
 
 # --- Final hardening: per-user LLM usage limits --------------------------------
@@ -2166,7 +2468,7 @@ def _run_multi_agent_outcome(
         path=path,
         ctx=ctx,
         llm_scope=llm_scope,
-        lease_guard=_lease_guard_for(db, task.id),
+        lease_guard=_lease_guard_for(db, task.id, claim_token=_expected_token_for(task)),
         is_cancelled=_cancel_flag(task.id),
         provider=str(getattr(llm_scope, "provider", "") or ""),
         model=str(getattr(llm_scope, "model", "") or ""),
@@ -2291,6 +2593,25 @@ def run_task_inline(
                 return {"status": "FAILED", "error": "task not found"}
             return {"status": row.status, "already_claimed": True}
         task = claimed
+        try:
+            task._expected_claim_token = _expected_token_for(task)
+        except Exception:
+            pass
+        # Worker-crash recovery gate: this claim adopted an expired RUNNING
+        # lease, so a predecessor may still be executing in a VM. Recover
+        # (quarantine -> destroy -> confirm) BEFORE any clone/boot/exec.
+        # Unconfirmed destruction blocks this run (BLOCKED, marker kept);
+        # a retry re-runs recovery idempotently. Fresh QUEUED claims skip
+        # the gate entirely (no predecessor ever ran).
+        if bool(getattr(task, "reclaim_via_expired_lease", False)):
+            _rec = _recover_predecessor(db, task)
+            if _rec.get("blocked"):
+                _set(db, task, status="BLOCKED", error="recovery blocked: predecessor VM destruction unconfirmed; workspace quarantined"[:1000])
+                _event(db, task.id, "BLOCKED", {"reason": "recovery_vm_uncertain", "detail": str(_rec.get("detail", ""))[:300]})
+                db.commit()
+                return {"status": "BLOCKED", "error": task.error, "recovery": "blocked"}
+            _event(db, task.id, "EXECUTION_RESUMED", {"at": "recovery"})
+            db.commit()
         if task.cancel_requested:
             # A stop landed between claim and here. The flag is the durable,
             # inspectable stop record; a repeated stop must not add a second
@@ -2566,7 +2887,7 @@ def run_task_inline(
         # worker is never reaped while it is actively executing.
         _last_renew = {"at": 0.0}
 
-        lease_guard = _lease_guard_for(db, task.id)
+        lease_guard = _lease_guard_for(db, task.id, claim_token=_expected_token_for(task))
 
         def _live(ev: dict) -> None:
             try:
@@ -2598,7 +2919,7 @@ def run_task_inline(
                 if long_tool or (
                     now_mono - _last_renew["at"] >= _settings.LEASE_RENEW_EVERY_S
                 ):
-                    ok = _renew_lease(db, task.id)
+                    ok = _renew_lease(db, task.id, claim_token=_expected_token_for(task))
                     _last_renew["at"] = now_mono
                     _event(
                         db,
@@ -2762,6 +3083,19 @@ def run_task_inline(
         )
         db.commit()
 
+        # Cancellation-uncertain (transport/kill failure, termination NOT
+        # confirmed): never a clean CANCELLED. The backend already
+        # quarantined the workspace and destroyed the VM; cleanup keeps
+        # the quarantine until destruction is re-confirmed, and history
+        # carries the reason. Checked before `result.cancelled` because
+        # an uncertain result must never be flattened into a plain cancel.
+        if getattr(result, "cancelled_uncertain", False):
+            reason = (getattr(result, "cancel_reason", "") or "")[:500]
+            _set(db, task, status="FAILED", error=f"cancellation uncertain: {reason}"[:1000])
+            _event(db, task.id, "CANCEL_UNCERTAIN", {"at": "agent_run", "reason": "cancellation_uncertain", "detail": reason[:500]})
+            db.commit()
+            _cleanup(task.id)
+            return {"status": task.status, "error": task.error}
         if result.cancelled:
             _set(db, task, status="CANCELLED", error="stopped by user")
             _event(db, task.id, "CANCELLED", {"at": "agent_run", "reason": "stopped_by_user"})

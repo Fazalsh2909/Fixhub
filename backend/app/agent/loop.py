@@ -8,8 +8,11 @@ cancellation, or the model finishing on its own.
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import re
+import stat as _stat
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -31,7 +34,12 @@ class LoopResult:
         default_factory=list
     )  # TOOL_CALL metadata for persistence
     cancelled: bool = False
-    # Final hardening: set when the loop stopped because the task lost its
+    # True when a command ended cancellation-uncertain: termination was NOT
+    # confirmed (transport failure / kill failure). Service maps this to
+    # FAILED (never CANCELLED), emits CANCEL_UNCERTAIN, and cleanup keeps
+    # the workspace quarantined until VM destruction is confirmed.
+    cancelled_uncertain: bool = False
+    cancel_reason: str = ""
     # execution lease. Service maps this to FAILED/lease_lost (never a silent
     # retry) so a fenced worker never performs further side effects.
     lease_lost: bool = False
@@ -177,6 +185,18 @@ def run_agent(
     script_time_ms = 0
     failed_tool_calls = 0
     first_patch_at: float | None = None
+    # Fingerprint of the workspace at run start. After every tool call the
+    # workspace is re-fingerprinted; the first run whose fingerprint differs
+    # from the previous one marks time-to-first-patch, regardless of which
+    # tool (write_file, edit_file, run_command, execute_code) or execution
+    # method produced the change. Detection is bounded (see
+    # _workspace_fingerprint): an oversized tree yields None and timing
+    # falls back to the explicit write/edit rule below. Firecracker guests
+    # reconcile into the host workspace only at sync points (git_status/
+    # git_diff/tools completion paths), so a guest-only edit is detected at
+    # the first sync that lands it on the host -- the same moment the host
+    # workspace actually changes, and never earlier than that.
+    _patch_baseline = _workspace_fingerprint(workspace)
     diagnosis = _diagnosis_brief(ctx)
     started = time.monotonic()
     iterations = 0
@@ -486,13 +506,16 @@ def run_agent(
                 governor.blocked_step(tc.name, args)
             else:
                 cached = governor.cached(tc.name, args)
+                _kwargs: dict = {}
+                if is_cancelled is not None and _call_accepts_cancel(_execute):
+                    _kwargs["is_cancelled"] = _cancelled
                 _raw_result = (
                     cached
                     if cached is not None
                     else (
-                        _execute(workspace, tc.name, args)
+                        _execute(workspace, tc.name, args, **_kwargs)
                         if tool_policy is None
-                        else _execute(workspace, tc.name, args, tool_policy)
+                        else _execute(workspace, tc.name, args, tool_policy, **_kwargs)
                     )
                 )
                 result = _compact_tool_result(tc.name, _raw_result)
@@ -542,6 +565,8 @@ def run_agent(
                 # never count as progress or investigation evidence.
                 failed_command = bool(meta) and (
                     meta.get("timed_out") is True
+                    or meta.get("cancelled_uncertain") is True
+                    or meta.get("cancelled") is True
                     or (
                         meta.get("exit_code") is not None
                         and meta.get("exit_code") != 0
@@ -584,8 +609,55 @@ def run_agent(
                 failed_tool_calls += 1
             if ok and tc.name in ("write_file", "edit_file") and first_patch_at is None:
                 first_patch_at = time.monotonic()
+            # Tool-agnostic first-patch detection: fingerprint once after each
+            # completed tool call (blocked/cancelled calls never ran, so skip
+            # them; once a patch is timed, fingerprinting stops entirely).
+            # A fingerprint change from ANY tool/method counts. Never raises:
+            # an unreadable workspace just keeps the explicit rule above.
+            if (
+                first_patch_at is None
+                and blocked is None
+                and not meta.get("cancelled")
+                and not meta.get("cancelled_uncertain")
+            ):
+                try:
+                    _now_fp = _workspace_fingerprint(workspace)
+                except Exception:
+                    _now_fp = None
+                if _now_fp is not None:
+                    if _patch_baseline is not None and _now_fp != _patch_baseline:
+                        first_patch_at = time.monotonic()
+                    _patch_baseline = _now_fp
             _emit(ev)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            # Cancellation-uncertain: stop now, never continue the batch.
+            # Termination was not confirmed; the service maps this to
+            # FAILED/CANCEL_UNCERTAIN (never a clean CANCELLED) and keeps
+            # the workspace quarantined until destruction is confirmed.
+            if meta.get("cancelled_uncertain"):
+                return LoopResult(
+                    False,
+                    "cancellation uncertain: termination not confirmed; workspace quarantined",
+                    iterations,
+                    tool_calls,
+                    events,
+                    cancelled=False,
+                    cancelled_uncertain=True,
+                    cancel_reason=str(result[:300]),
+                    **_metrics_snapshot(),
+                )
+            # A cancelled command (Stop during execution) ends the run here:
+            # never feed its result to the model or start another tool.
+            if meta.get("cancelled") or _cancelled():
+                return LoopResult(
+                    False,
+                    "cancelled by user",
+                    iterations,
+                    tool_calls,
+                    events,
+                    cancelled=True,
+                    **_metrics_snapshot(),
+                )
             # Recovery nudge after a stretch of redundant activity; stop
             # honestly if the run cannot produce new evidence.
             note = governor.nudge()
@@ -1199,6 +1271,84 @@ def _window(messages: list[dict], events: list[dict], brief: str = "") -> list[d
         out[tool_idx]["content"] = _clip_middle(content, max(120, len(content) // 2))
     return out
 
+_FP_MAX_FILES = 8000
+_FP_MAX_FILE_BYTES = 2_000_000
+_FP_EXCLUDE_DIRS = frozenset({".git", "__pycache__", ".fixhub-sync", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".cache", ".venv", "venv", "node_modules"})
+_FP_EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".tmp", ".temp", ".log", ".swp", ".swo", ".fixhub-tmp")
+_FP_EXCLUDE_NAMES = frozenset({".DS_Store"})
+
+
+def _workspace_fingerprint(workspace: str) -> str | None:
+    """Bounded content fingerprint of the host workspace, or None.
+
+    Maps each regular, non-symlink, non-sensitive file (relpath with
+    forward slashes) to (size, mtime_ns): metadata only, no content reads,
+    so a re-fingerprint is a stat walk, not a full-workspace hash. `.git`
+    internals, `__pycache__`, `.fixhub-sync` state, other caches/tool
+    dirs, temp/log files, sensitive names, symlinks, and
+    non-regular files are excluded -- the same exclusion contract as the
+    Firecracker manifest sync, so sync/temp state alone never counts as
+    a patch. Returns None (never a partial fingerprint) when the tree
+    exceeds the entry/file bounds or cannot be read: a partial map could
+    change spuriously and invent a patch time. Never raises.
+    """
+    try:
+        from app.agent.paths import is_sensitive as _is_sensitive
+    except Exception:
+        return None
+    try:
+        root = os.path.abspath(str(workspace or ""))
+        if not os.path.isdir(root):
+            return None
+        entries: dict[str, tuple[int, int]] = {}
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            kept = []
+            for d in dirs:
+                if d in _FP_EXCLUDE_DIRS or d.endswith(".egg-info"):
+                    continue
+                full_d = os.path.join(cur, d)
+                try:
+                    if os.path.islink(full_d):
+                        continue
+                    if not _stat.S_ISDIR(os.lstat(full_d).st_mode):
+                        continue
+                except OSError:
+                    continue
+                kept.append(d)
+            dirs[:] = kept
+            for name in files:
+                full = os.path.join(cur, name)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                parts = rel.split("/")
+                if any(p in _FP_EXCLUDE_DIRS for p in parts):
+                    continue
+                if (
+                    name in _FP_EXCLUDE_NAMES
+                    or name.endswith(_FP_EXCLUDE_SUFFIXES)
+                    or name.endswith("~")
+                ):
+                    continue
+                if _is_sensitive(rel):
+                    continue
+                try:
+                    if os.path.islink(full):
+                        continue
+                    st = os.lstat(full)
+                except OSError:
+                    return None
+                if not _stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > _FP_MAX_FILE_BYTES:
+                    return None
+                entries[rel] = (st.st_size, st.st_mtime_ns)
+                if len(entries) > _FP_MAX_FILES:
+                    return None
+        payload = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    except Exception:
+        return None
+
+
 def _require(args: dict, *fields: str) -> str | None:
     """Validate required tool args. Returns an ERROR message or None when ok.
 
@@ -1217,11 +1367,33 @@ def _require(args: dict, *fields: str) -> str | None:
     return None
 
 
-def _execute(workspace: str, name: str, args: dict, policy=None) -> str:
+def _call_accepts_cancel(fn) -> bool:
+    """True when `fn` accepts an `is_cancelled` kwarg (or **kwargs).
+
+    Signature inspection, never try/except-and-retry: a TypeError raised
+    INSIDE a tool after it already ran a script must never cause the
+    script to run a second time.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "is_cancelled" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _execute(workspace: str, name: str, args: dict, policy=None, is_cancelled=None) -> str:
     """Dispatch one tool call, after the (optional) agent permission check.
 
     `policy` is only passed by the multi-agent runtime; the single-agent path
     calls with three arguments so its behaviour is byte-for-byte unchanged.
+    `is_cancelled` (optional callable, keyword-only by position after
+    `policy`) is threaded into run_command/execute_code so Stop terminates
+    a running script promptly instead of waiting out its full timeout;
+    older callers that pass only three positional args keep working.
+    Existing test monkeypatches stub `_execute` with a 3-arg lambda, so the
+    loop calls it with the extra kwarg only when a cancel callable exists.
     """
     if policy is not None:
         refusal = policy.check(name, args if isinstance(args, dict) else {})
@@ -1259,6 +1431,8 @@ def _execute(workspace: str, name: str, args: dict, policy=None) -> str:
         if name == "run_command":
             if err := _require(args, "command"):
                 return err
+            if _call_accepts_cancel(fn):
+                return fn(workspace, args["command"], args.get("cwd", ".") or ".", is_cancelled=is_cancelled)
             return fn(workspace, args["command"], args.get("cwd", ".") or ".")
         if name == "execute_code":
             if err := _require(args, "language", "code"):
@@ -1267,12 +1441,16 @@ def _execute(workspace: str, name: str, args: dict, policy=None) -> str:
                 timeout_val = int(args.get("timeout_seconds"))
             except (TypeError, ValueError):
                 timeout_val = None
+            _code_kwargs: dict = {}
+            if _call_accepts_cancel(fn):
+                _code_kwargs["is_cancelled"] = is_cancelled
             return fn(
                 workspace,
                 args.get("language"),
                 args.get("code"),
                 args.get("working_directory", ".") or ".",
                 timeout_val,
+                **_code_kwargs,
             )
         return f"ERROR: unhandled tool: {name}"
     except (ValueError, OSError) as exc:
@@ -1324,6 +1502,11 @@ def _parse_command_result(text: str) -> dict:
     m = re.search(r"^cancelled:\s*(true|false)", text, re.MULTILINE)
     if m:
         out["cancelled"] = m.group(1) == "true"
+    m = re.search(r"^cancelled_uncertain:\s*(true|false)", text, re.MULTILINE)
+    if m:
+        out["cancelled_uncertain"] = m.group(1) == "true"
+    if out.get("cancelled_uncertain"):
+        out.setdefault("cancelled", False)
     m = re.search(r"^truncated:\s*(true|false)", text, re.MULTILINE)
     if m:
         out["truncated"] = m.group(1) == "true"

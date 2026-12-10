@@ -1,4 +1,13 @@
-"""Compare existing individual-tool execution vs batched execute_code.
+"""FUNCTIONAL STUB BENCHMARK -- not a live-model performance benchmark.
+
+This harness compares existing individual-tool execution vs batched
+execute_code with a DETERMINISTIC SCRIPTED model (fixed tool-call queue,
+no provider, no tokens). It proves functional parity and round-trip/tool-
+count reduction only. It must never be reported as live performance.
+The live-model gate is the separate 30-50 task benchmark documented in
+`live-30-50.md` (same provider/model, real tasks, provider-reported
+tokens only). Keep the two apart in every report: stub numbers here,
+live numbers there, never merged or averaged together.
 
 Usage (from backend/):
     python tests/benchmark/compare_batched.py [--out results/batched-<ts>.json]
@@ -213,19 +222,25 @@ def main() -> int:
         "batched": _summarize([c["batched"] for c in per_case]),
     }
     report = {
+        "benchmark_kind": "functional_stub",
+        "live_model_benchmark": False,
         "cases": per_case,
         "summary": summary,
         "note": (
-            "Deterministic scripted-model architectural comparison on the "
-            "host sandbox. Proves round-trip/tool-count reduction and "
-            "outcome parity on these cases; it is NOT the 30-50 task live "
-            "benchmark (same provider/model, real issues) that gates "
-            "adoption. Tokens are null unless the provider reported usage."
+            "FUNCTIONAL STUB benchmark: deterministic scripted model, host "
+            "sandbox, no provider. Proves round-trip/tool-count reduction "
+            "and outcome parity on these cases only; it is NOT performance "
+            "evidence. The live-model gate is the separate 30-50 task "
+            "benchmark in live-30-50.md (same provider/model, real issues, "
+            "provider-reported tokens only). Never merge stub and live "
+            "numbers. Tokens are null unless a provider reported usage."
         ),
     }
     out = args.out or str(HERE / "results" / f"batched-{int(time.time())}.json")
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(report, indent=2))
+    print("benchmark_kind: functional_stub (deterministic scripted model; "
+          "NOT a live-model performance benchmark -- see live-30-50.md)")
     print(f"wrote {out}")
     print(json.dumps(summary, indent=2))
     return 0

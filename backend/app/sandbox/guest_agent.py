@@ -27,7 +27,7 @@ import socket
 import struct
 import tarfile
 
-_OPS = {"exec", "exec_shell", "read", "write", "list", "manifest", "git_status", "git_diff"}
+_OPS = {"exec", "exec_shell", "cancel", "read", "write", "list", "manifest", "git_status", "git_diff"}
 
 _TOKEN_URL_RE = re.compile(r"(https?://)([^/@\s]+@)([^\s]+)")
 _X_TOKEN_RE = re.compile(r"x-access-token:[^@\s]+@")
@@ -43,6 +43,7 @@ def build_request(
     timeout_s: int = 180,
     cap_bytes: int = 20_000,
     req_id: str = "",
+    target_req_id: str = "",
 ) -> dict:
     if op not in _OPS:
         raise ValueError(f"unknown guest op: {op}")
@@ -56,6 +57,7 @@ def build_request(
         "timeout_s": int(timeout_s or 180),
         "cap_bytes": int(cap_bytes or 20_000),
         "req_id": req_id or "r1",
+        "target_req_id": target_req_id or "",
     }
 
 
