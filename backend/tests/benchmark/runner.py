@@ -185,11 +185,7 @@ def main() -> int:
     for spec in selected:
         res = run_scenario(root, spec)
         results.append(res)
-        print(
-            f"{res['scenario_id']:22s} {res['result']:6s} "
-            f"steps={res['agent_steps']:<4d} tools={res['tool_calls']:<4d} "
-            f"{res['runtime_s']:.0f}s {res['failure_category'] or ''}"
-        )
+        print(_result_line(res))
     summary = summarize(results)
     print_report(summary, results)
     written = _write_results(
@@ -212,21 +208,37 @@ def _git(path, *args):
     )
 
 
+def _git_required(path, *args):
+    """Git step the fixture cannot continue without.
+
+    A failed `git clone` used to surface one call later as a cryptic
+    `NotADirectoryError: [WinError 267]` from the next `cwd=` start, which
+    named neither git nor its stderr. Fail here with the cause instead.
+    """
+    proc = _git(path, *args)
+    if int(getattr(proc, "returncode", 0) or 0) != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"git {args[0] if args else ''} failed in {path!r}: {detail[:300]}"
+        )
+    return proc
+
+
 def _fixture_remote(parent, spec):
     remote = os.path.join(parent, "origin.git")
-    _git(parent, "init", "--bare", remote)
+    _git_required(parent, "init", "--bare", remote)
     work = os.path.join(parent, "seed")
-    _git(parent, "clone", remote, work)
-    _git(work, "config", "user.email", "bench@bench")
-    _git(work, "config", "user.name", "bench")
+    _git_required(parent, "clone", remote, work)
+    _git_required(work, "config", "user.email", "bench@bench")
+    _git_required(work, "config", "user.name", "bench")
     for rel, content in spec["files"].items():
         dst = os.path.join(work, rel)
         os.makedirs(os.path.dirname(dst) or work, exist_ok=True)
         with open(dst, "w", encoding="utf-8") as fh:
             fh.write(content)
-    _git(work, "add", "-A")
-    _git(work, "commit", "-m", "fixture")
-    _git(work, "push", "-u", "origin", "HEAD:main")
+    _git_required(work, "add", "-A")
+    _git_required(work, "commit", "-m", "fixture")
+    _git_required(work, "push", "-u", "origin", "HEAD:main")
     subprocess.run(
         ["git", "symbolic-ref", "HEAD", "refs/heads/main"],
         cwd=remote,
@@ -326,6 +338,24 @@ def run_scenario(root, spec):
         }
     )
     return _finalize(spec, data)
+
+
+def _result_line(res):
+    """One console line per scenario, with the FIRST failure cause.
+
+    The category alone ("OTHER", "LIFECYCLE_FAILURE") cannot be acted on:
+    the evidence field already carries the earliest concrete failure, so
+    print it instead of requiring the JSON file to be opened.
+    """
+    line = (
+        f"{res['scenario_id']:22s} {res['result']:6s} "
+        f"steps={res['agent_steps']:<4d} tools={res['tool_calls']:<4d} "
+        f"{res['runtime_s']:.0f}s {res['failure_category'] or ''}"
+    )
+    evidence = str(res.get("evidence") or "").strip()
+    if res.get("result") == "FAIL" and evidence:
+        line += " | " + " ".join(evidence.split())[:200]
+    return line
 
 
 def _skipped(spec, reason):

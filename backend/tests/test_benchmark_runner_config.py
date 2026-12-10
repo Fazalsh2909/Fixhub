@@ -148,6 +148,124 @@ def test_ensure_results_dir_fails_fast_on_unwritable_path(runner, tmp_path):
         runner._ensure_results_dir(str(blocker / "results"))
 
 
+def _proc(returncode, stderr="", stdout=""):
+    class _P:
+        pass
+
+    p = _P()
+    p.returncode = returncode
+    p.stderr = stderr
+    p.stdout = stdout
+    return p
+
+
+def test_host_mode_never_imports_firecracker():
+    """A host benchmark must not even load the microVM backend module.
+
+    Run in a fresh interpreter: the test suite itself imports firecracker
+    elsewhere, so only a clean process proves the harness path does not.
+    """
+    import subprocess
+
+    code = (
+        "import sys;"
+        "sys.path.insert(0, %r);"
+        "import importlib.util as u;"
+        "s = u.spec_from_file_location('bench_runner', %r);"
+        "m = u.module_from_spec(s); s.loader.exec_module(m);"
+        "m._apply_sandbox_backend('host');"
+        "from app.sandbox.backend import get_backend, active_backend_name;"
+        "b = get_backend();"
+        "print(b.name, active_backend_name(),"
+        " 'app.sandbox.firecracker' in sys.modules)"
+    ) % (os.path.dirname(_RUNNER_PATH), _RUNNER_PATH)
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.split() == ["host", "host", "False"]
+
+
+def test_host_command_path_never_touches_network_isolation(runner, tmp_path):
+    """Host execution must not call netns/nft/conntrack code (no CAP_NET_ADMIN)."""
+    import app.sandbox.net as net
+
+    called = []
+
+    def _boom(name):
+        def _inner(*a, **k):
+            called.append(name)
+            raise AssertionError(f"host backend called {name}")
+
+        return _inner
+
+    with _mock.patch.object(net, "ensure_isolation", _boom("ensure_isolation")), (
+        _mock.patch.object(net, "destroy_isolation", _boom("destroy_isolation"))
+    ), _mock.patch.object(net, "_flush_task_conntrack", _boom("conntrack")):
+        runner._apply_sandbox_backend("host")
+        from app.sandbox.backend import get_backend
+
+        backend = get_backend()
+        result = backend.run_command(str(tmp_path), "echo bench-ok")
+        backend.destroy(str(tmp_path))
+    assert called == []
+    assert (result.returncode or 0) == 0
+    assert "bench-ok" in (result.stdout or "")
+
+
+def test_explicit_firecracker_backend_still_selected():
+    from app.sandbox.backend import get_backend
+
+    backend = get_backend("firecracker")
+    assert backend.name == "firecracker"
+
+
+def test_selection_is_live_from_init_through_teardown(monkeypatch):
+    """No cached/singleton backend: every dispatch reads the live setting."""
+    from app.config import settings
+    from app.sandbox.backend import active_backend_name, get_backend
+
+    original = settings.SANDBOX_BACKEND
+    try:
+        monkeypatch.setattr(settings, "SANDBOX_BACKEND", "host")
+        assert active_backend_name() == "host"
+        assert get_backend().name == "host"
+        monkeypatch.setattr(settings, "SANDBOX_BACKEND", "firecracker")
+        assert active_backend_name() == "firecracker"
+        assert get_backend().name == "firecracker"
+        monkeypatch.setattr(settings, "SANDBOX_BACKEND", "host")
+        assert get_backend().name == "host"
+    finally:
+        settings.SANDBOX_BACKEND = original
+
+
+def test_git_required_reports_the_failing_command(runner, tmp_path):
+    failure = _proc(128, stderr="fatal: could not create work tree dir")
+    with _mock.patch.object(runner, "_git", lambda *a, **k: failure):
+        with pytest.raises(RuntimeError) as excinfo:
+            runner._fixture_remote(str(tmp_path), {"files": {}})
+    message = str(excinfo.value)
+    assert "git init" in message
+    assert "could not create work tree dir" in message
+
+
+def test_result_line_prints_first_failure_evidence(runner):
+    fail = {
+        "scenario_id": "01-off-by-one",
+        "result": "FAIL",
+        "agent_steps": 4,
+        "tool_calls": 4,
+        "runtime_s": 1.0,
+        "failure_category": "LIFECYCLE_FAILURE",
+        "evidence": "status BLOCKED != COMPLETED\nreason: workspace root",
+    }
+    line = runner._result_line(fail)
+    assert "LIFECYCLE_FAILURE" in line
+    assert "status BLOCKED != COMPLETED reason: workspace root" in line
+    passed = dict(fail, result="PASS", failure_category="", evidence="ignored")
+    assert "ignored" not in runner._result_line(passed)
+
+
 def test_benchmark_has_30_scenarios(runner):
     """The full host benchmark is 30 scenarios (guard against silent loss)."""
     from tests.benchmark.scenarios import SCENARIOS
