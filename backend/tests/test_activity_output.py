@@ -131,7 +131,11 @@ def test_run_agent_persists_bounded_output_with_the_tool_event(monkeypatch, tmp_
     )
 
     assert out.finished is True
+    # Live stream: one started marker plus one completed outcome.
     events = [event for event in seen if event.get("tool") == "run_command"]
+    assert len(events) == 2
+    assert events[0].get("phase") == "started"
+    events = [event for event in events if event.get("phase") == "completed"]
     assert len(events) == 1
     assert events[0]["exit_code"] == 1
     assert events[0]["output"] == "1 failed, 12 passed"

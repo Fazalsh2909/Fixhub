@@ -94,7 +94,11 @@ def test_fixture_full_lifecycle(db, tmp_path, monkeypatch):
                  "AGENT_FINISHED", "COMMIT_CREATED"):
         assert need in types, types
     # The agent read the workflow first (CI-first), not blind browsing.
+    # Only completed tool outcomes count; started/model markers are
+    # lifecycle rows, not tool results.
     reads = [json.loads(e.data_json)["args"].get("path", "")
              for e in db.query(TaskEvent).filter(TaskEvent.task_id == task.id,
-                                                 TaskEvent.type == "TOOL_CALL").all()]
+                                                 TaskEvent.type == "TOOL_CALL").all()
+             if json.loads(e.data_json).get("phase") in ("completed", None)
+             and json.loads(e.data_json).get("tool") == "read_file"]
     assert reads[0] == ".github/workflows/ci.yml"
