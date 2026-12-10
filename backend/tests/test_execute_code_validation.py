@@ -296,6 +296,20 @@ def test_guest_cancel_before_registration_kills_at_start(tmp_path):
 # real-shell cancel/timeout/process-tree proofs below.
 
 
+def test_workspace_fingerprint_empty_and_errors(ws):
+    """Empty/valid workspace fingerprints; errors raise (never silent None)."""
+    from app.agent.loop import _workspace_fingerprint
+
+    empty = os.path.join(ws, "empty-ws")
+    os.makedirs(empty)
+    assert _workspace_fingerprint(empty) is not None, "empty valid workspace must hash"
+    assert _workspace_fingerprint(ws) is not None
+    with pytest.raises((FileNotFoundError, NotADirectoryError, OSError)):
+        _workspace_fingerprint(os.path.join(ws, "definitely-missing-dir"))
+    with pytest.raises((FileNotFoundError, NotADirectoryError, OSError)):
+        _workspace_fingerprint(os.path.join(ws, "sub", "calc.py"))
+
+
 def test_workspace_fingerprint_ignores_temp_and_cache_files(ws):
     """Fingerprint: real edits change it; temp/cache/log-only changes do not."""
     from app.agent.loop import _workspace_fingerprint
@@ -365,7 +379,7 @@ def test_execute_never_runs_script_twice_on_tool_typeerror(monkeypatch, tmp_path
         calls["n"] += 1
         raise TypeError("internal bug after running")
 
-    monkeypatch.setattr(_loop._tools.DISPATCH, "run_command", boom)
+    monkeypatch.setitem(_loop._tools.DISPATCH, "run_command", boom)
     try:
         _loop._execute(str(tmp_path), "run_command", {"command": "echo hi"})
         raised = False
@@ -383,3 +397,76 @@ def test_flag_off_hides_from_multi_agent_schemas(monkeypatch):
         names = [s["function"]["name"] for s in _reg.tool_schemas(_reg.get(agent))]
         assert "execute_code" not in names, agent
         assert "run_command" in names, agent
+
+
+def _load_guest_agent():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "guest_agent_under_test2",
+        os.path.join(os.path.dirname(__file__), "..", "app", "sandbox", "guest", "agent.py"),
+    )
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    return agent
+
+
+def test_guest_cancel_unknown_id_bounded_and_expires(tmp_path):
+    """Unknown-id cancels: bounded to capacity, TTL-expired, never kill others."""
+    agent = _load_guest_agent()
+    root = str(tmp_path)
+    resp = agent._handle(
+        {"op": "cancel", "cwd": ".", "req_id": "c0", "target_req_id": "ghost-x"}, root
+    )
+    assert resp.get("cancelled") is False, resp
+    for i in range(agent._CANCEL_PENDING_MAX + 50):
+        agent._handle(
+            {"op": "cancel", "cwd": ".", "req_id": f"c{i}", "target_req_id": f"ghost-{i}"},
+            root,
+        )
+    with agent._RUNNING_LOCK:
+        assert len(agent._CANCEL_PENDING) <= agent._CANCEL_PENDING_MAX, (
+            "pending cancel state must stay bounded"
+        )
+        # Backdate everything past TTL: the next prune (any cancel) expires it.
+        for k in list(agent._CANCEL_PENDING):
+            agent._CANCEL_PENDING[k] = time.monotonic() - (agent._CANCEL_PENDING_TTL_S + 5)
+    agent._handle(
+        {"op": "cancel", "cwd": ".", "req_id": "cx", "target_req_id": "fresh-1"}, root
+    )
+    with agent._RUNNING_LOCK:
+        assert set(agent._CANCEL_PENDING) == {"fresh-1"}, dict(agent._CANCEL_PENDING)
+
+
+def test_guest_cancel_concurrent_ids_isolated(tmp_path):
+    """Cancelling exec B must not kill exec A; both clean up on completion."""
+    agent = _load_guest_agent()
+    root = str(tmp_path)
+    results = {}
+
+    def run(name, cmd, timeout_s):
+        results[name] = agent._handle(
+            {"op": "exec_shell", "cwd": ".", "command": cmd,
+             "timeout_s": timeout_s, "cap_bytes": 20000, "req_id": name},
+            root,
+        )
+
+    import threading as _th
+
+    ta = _th.Thread(target=run, args=("exec-a", "sleep 30", 30))
+    tb = _th.Thread(target=run, args=("exec-b", "sleep 30", 30))
+    ta.start()
+    tb.start()
+    time.sleep(0.8)
+    agent._handle(
+        {"op": "cancel", "cwd": ".", "req_id": "cc", "target_req_id": "exec-b"}, root
+    )
+    agent._handle(
+        {"op": "cancel", "cwd": ".", "req_id": "cc2", "target_req_id": "exec-a"}, root
+    )
+    ta.join(timeout=10)
+    tb.join(timeout=10)
+    assert results["exec-a"].get("cancelled") is True, results
+    assert results["exec-b"].get("cancelled") is True, results
+    with agent._RUNNING_LOCK:
+        assert not agent._RUNNING and not agent._CANCEL_PENDING

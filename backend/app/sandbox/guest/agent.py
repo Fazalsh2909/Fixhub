@@ -29,6 +29,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 
 PORT = 5000
 CAP_DEFAULT = 20_000
@@ -79,12 +80,32 @@ def _cap(text: str, cap: int) -> tuple[str, bool]:
 # Running scripts by request id, so a separate `cancel` request can kill the
 # whole process group promptly. Only the matching request id is killed;
 # an unknown id is a no-op (never kills the agent itself). A cancel that
-# lands BEFORE its exec is registered is remembered (pending set), so the
-# exec kills its own process group as soon as it starts instead of running
-# to the full timeout. Entries are dropped on completion.
+# lands BEFORE its exec is registered is remembered briefly (pending map),
+# so the exec kills its own process group as soon as it starts instead of
+# running to the full timeout. Entries are dropped on completion, on
+# timeout, on consumption at registration, by TTL expiry, and by a hard
+# capacity bound: a cancel for an unknown id can never grow this map
+# without limit, and a much-later exec that reuses an id is never killed
+# by a stale entry. The TTL is deliberately short: registration follows
+# Popen immediately, so a genuine cancel-before-registration lands well
+# inside it, while an unknown id vanishes within a second.
 _RUNNING: dict[str, subprocess.Popen] = {}
-_CANCEL_PENDING: set[str] = set()
+_CANCEL_PENDING: dict[str, float] = {}
+_CANCEL_PENDING_MAX = 128
+_CANCEL_PENDING_TTL_S = 1.0
 _RUNNING_LOCK = threading.Lock()
+
+
+def _prune_cancel_pending(now: float | None = None) -> None:
+    """Drop expired pending entries and enforce capacity. Lock held by caller."""
+    if now is None:
+        now = time.monotonic()
+    expired = [k for k, t in _CANCEL_PENDING.items() if now - t > _CANCEL_PENDING_TTL_S]
+    for k in expired:
+        del _CANCEL_PENDING[k]
+    while len(_CANCEL_PENDING) > _CANCEL_PENDING_MAX:
+        oldest = min(_CANCEL_PENDING, key=_CANCEL_PENDING.__getitem__)
+        del _CANCEL_PENDING[oldest]
 
 
 def _kill_group(proc) -> None:
@@ -109,7 +130,9 @@ def _handle(req: dict, root: str) -> dict:
         with _RUNNING_LOCK:
             proc = _RUNNING.get(target)
             if proc is None and target:
-                _CANCEL_PENDING.add(target)
+                _prune_cancel_pending()
+                _CANCEL_PENDING[target] = time.monotonic()
+                _prune_cancel_pending()
         if proc is not None:
             try:
                 proc._fixhub_cancelled = True
@@ -143,9 +166,10 @@ def _handle(req: dict, root: str) -> dict:
         my_id = str(req_id)
         with _RUNNING_LOCK:
             _RUNNING[my_id] = proc
+            _prune_cancel_pending()
             pre_cancelled = my_id in _CANCEL_PENDING
             if pre_cancelled:
-                _CANCEL_PENDING.discard(my_id)
+                del _CANCEL_PENDING[my_id]
         if pre_cancelled:
             # Cancel arrived before registration: kill it now, at once.
             try:
@@ -163,7 +187,8 @@ def _handle(req: dict, root: str) -> dict:
         finally:
             with _RUNNING_LOCK:
                 _RUNNING.pop(str(req_id), None)
-                _CANCEL_PENDING.discard(str(req_id))
+                _CANCEL_PENDING.pop(str(req_id), None)
+                _prune_cancel_pending()
         cancelled_flag = bool(getattr(proc, "_fixhub_cancelled", False))
         if cancelled_flag:
             timed_out, code = False, None

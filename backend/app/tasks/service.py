@@ -1987,22 +1987,27 @@ def _recover_predecessor(db, task: Task) -> dict:
     """Worker-crash recovery gate, run after claim and before clone/boot.
 
     A reclaim of an expired RUNNING lease means a predecessor worker may
-    have died mid-execution with a VM and guest process still alive. Before
-    this worker may clone, boot, or execute anything:
+    have died mid-execution -- or may merely have stalled while still
+    alive. Lease expiry alone proves nothing about the old process, so
+    this gate fail-closes in both backends:
 
     1. record WORKER_LOST + LEASE_EXPIRED + RECOVERY_STARTED;
-    2. probe this task's VM state (canonical + agent siblings);
-    3. if a previous VM exists, quarantine the workspace FIRST, then
-       destroy it (only this task's VMs), and release the quarantine only
-       on confirmed destruction (see _cleanup's quarantine order);
-    4. if destruction cannot be confirmed, leave the marker in place and
-       return {"blocked": True, ...} — the caller must not proceed. Never
-       reports a safe recovery while the old execution may still run.
+    2. inspect the predecessor OWNER (host, pid, pid_start) and the
+       task's VM records (persisted discovery, disk-first);
+    3. a still-live/unprovable predecessor owner BLOCKS (a live worker's
+       guest may still write the workspace). A host-backend predecessor
+       can never be proven dead from here, so host recovery ALWAYS
+       quarantines first and blocks -- a missing VM record is not proof
+       that no process runs;
+    4. firecracker with provably-dead/no owner: quarantine FIRST, destroy
+       only this task's keys (canonical + persisted agent/snapshot),
+       release only on confirmed destruction of every key;
+    5. firecracker with no VM record and no owner evidence at all: the
+       predecessor never booted a VM, so no VM can write the workspace --
+       RECOVERY_SAFE. This is the ONLY no-record safe path, and it is
+       firecracker-only because only there is the probe exhaustive.
 
-    Idempotent: a second run finds no VM (or the same marker), re-confirms,
-    and either releases or stays blocked. Never touches another task's VM:
-    every firecracker call is keyed by this task id or its derived agent
-    keys, and vm_state_for_task only reads this task's jail.
+    Idempotent across restarts; never touches another task's VM.
     """
     tid = int(task.id)
     _event(db, tid, "WORKER_LOST", {"reason": "lease_expired_reclaim", "by": str(getattr(task, "claimed_by", "") or "")[:64]})
@@ -2034,45 +2039,99 @@ def _recover_predecessor(db, task: Task) -> dict:
             "live_pid": state.get("live_pid"),
             "owner_pid": owner.get("pid"),
             "owner_worker": str(owner.get("worker", "") or "")[:64],
+            "owner_host": str(owner.get("host", "") or "")[:64],
+            "owner_pid_start": str(owner.get("pid_start", "") or "")[:64],
+            "owner_live": state.get("owner_live"),
+            "owner_uncertain": state.get("owner_uncertain"),
+            "vm_keys": state.get("vm_keys") or [],
             "backend": backend_name,
         },
     )
     db.commit()
+
+    def _quarantine_first(reason: str) -> None:
+        try:
+            _ws.quarantine_workspace(tid, reason)
+        except Exception:
+            pass
+        _event(db, tid, "WORKSPACE_QUARANTINED", {"reason": reason, "at": "recovery"})
+        db.commit()
+
+    def _blocked(detail: str, vm_found: bool) -> dict:
+        _event(db, tid, "VM_DESTROY_UNCERTAIN", {"at": "recovery", "backend": backend_name, "detail": detail[:200]})
+        db.commit()
+        return {"blocked": True, "vm_found": bool(vm_found), "confirmed": False, "detail": detail}
+
+    # --- Host backend: predecessor death is unprovable. Fail closed. ---
+    if backend_name != "firecracker":
+        _quarantine_first("host_backend_predecessor_unprovable")
+        return _blocked(
+            "host backend: predecessor process state unprovable; "
+            "workspace quarantined until an operator confirms the host is clean",
+            bool(state.get("any_record")),
+        )
+
+    # --- Firecracker: inspect predecessor owner identity/liveness. ---
+    owner_live = state.get("owner_live")
+    owner_uncertain = state.get("owner_uncertain")
+    if owner_live is None or owner_uncertain is None:
+        # Probe shape without liveness fields (older fakes): derive from
+        # the canonical owner record alone, fail closed on any doubt.
+        try:
+            from app.sandbox import firecracker as _fc2
+
+            verdict = _fc2.owner_process_live(owner) if owner else False
+        except Exception:
+            verdict = None
+        owner_live = verdict is True
+        owner_uncertain = verdict is None
+    if owner_live:
+        _quarantine_first("predecessor_owner_live")
+        return _blocked(
+            "predecessor owner process still alive (pid+start verified); "
+            "workspace quarantined until it exits",
+            bool(state.get("any_record")),
+        )
+    if owner_uncertain:
+        _quarantine_first("predecessor_owner_unprovable")
+        return _blocked(
+            "predecessor owner identity unprovable (foreign host or live "
+            "pid without start identity); workspace quarantined",
+            bool(state.get("any_record")),
+        )
     if not state.get("any_record"):
+        # Firecracker-only safe path: the disk-first probe found no jail,
+        # no owner record, no pid and no registry entry for this task, so
+        # no predecessor VM ever booted and none can write the workspace.
         _event(db, tid, "RECOVERY_SAFE", {"reason": "no_previous_vm", "backend": backend_name})
         db.commit()
         return {"blocked": False, "vm_found": False, "confirmed": True}
-    # A previous VM may exist: quarantine FIRST, then destroy.
-    try:
-        _ws.quarantine_workspace(tid, "worker lost: predecessor VM termination unconfirmed")
-    except Exception:
-        pass
-    _event(db, tid, "WORKSPACE_QUARANTINED", {"reason": "predecessor_vm_unconfirmed", "at": "recovery"})
-    db.commit()
+    # A previous VM may exist: quarantine FIRST, then destroy every key.
+    _quarantine_first("predecessor_vm_unconfirmed")
     confirmed = False
     detail = ""
-    if backend_name == "firecracker":
-        try:
-            from app.sandbox import firecracker as _fc
+    vm_keys = [int(k) for k in (state.get("vm_keys") or []) if int(k)] or [tid]
+    if tid not in vm_keys:
+        vm_keys = [tid] + vm_keys
+    try:
+        from app.sandbox import firecracker as _fc
 
-            confirmed = bool(_fc.destroy(tid))
+        confirmed = True
+        for _key in vm_keys:
+            confirmed = bool(_fc.destroy(int(_key))) and confirmed
+        if any(int(_k) != tid for _k in vm_keys):
             try:
                 _fc.destroy_agent_vms(tid)
             except Exception:
                 pass
-            if confirmed:
-                try:
-                    confirmed = bool(_fc.release_quarantine_after_destroy(tid))
-                except Exception:
-                    confirmed = False
-        except Exception as exc:
-            detail = str(exc)[:200]
-    else:
-        # Host backend: no VM exists, but host processes from the crashed
-        # worker cannot be proven dead from here. Stay quarantined and let
-        # the caller's BLOCKED path surface it; an operator retries recovery
-        # (idempotent) once the host is known clean.
-        detail = "host backend: predecessor process state unprovable"
+        if confirmed:
+            try:
+                confirmed = bool(_fc.release_quarantine_after_destroy(tid))
+            except Exception:
+                confirmed = False
+    except Exception as exc:
+        detail = str(exc)[:200]
+        confirmed = False
     if confirmed:
         _event(db, tid, "VM_DESTROY_CONFIRMED", {"at": "recovery"})
         _event(db, tid, "WORKSPACE_RELEASED", {"at": "recovery", "after": "vm_destroy_confirmed"})
@@ -2085,9 +2144,10 @@ def _recover_predecessor(db, task: Task) -> dict:
         _event(db, tid, "RECOVERY_SAFE", {"reason": "predecessor_destroyed", "backend": backend_name})
         db.commit()
         return {"blocked": False, "vm_found": True, "confirmed": True}
-    _event(db, tid, "VM_DESTROY_UNCERTAIN", {"at": "recovery", "backend": backend_name, "detail": detail[:200]})
-    db.commit()
-    return {"blocked": True, "vm_found": True, "confirmed": False, "detail": detail}
+    return _blocked(detail or "predecessor VM destruction unconfirmed", True)
+
+
+
 
 
 # --- Final hardening: per-user LLM usage limits --------------------------------

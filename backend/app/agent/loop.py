@@ -8,6 +8,7 @@ cancellation, or the model finishing on its own.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -612,18 +613,16 @@ def run_agent(
             # Tool-agnostic first-patch detection: fingerprint once after each
             # completed tool call (blocked/cancelled calls never ran, so skip
             # them; once a patch is timed, fingerprinting stops entirely).
-            # A fingerprint change from ANY tool/method counts. Never raises:
-            # an unreadable workspace just keeps the explicit rule above.
+            # A fingerprint change from ANY tool/method counts. A None result
+            # (oversized bound) simply keeps the explicit rule above; a real
+            # filesystem error propagates instead of masquerading as no patch.
             if (
                 first_patch_at is None
                 and blocked is None
                 and not meta.get("cancelled")
                 and not meta.get("cancelled_uncertain")
             ):
-                try:
-                    _now_fp = _workspace_fingerprint(workspace)
-                except Exception:
-                    _now_fp = None
+                _now_fp = _workspace_fingerprint(workspace)
                 if _now_fp is not None:
                     if _patch_baseline is not None and _now_fp != _patch_baseline:
                         first_patch_at = time.monotonic()
@@ -1288,66 +1287,59 @@ def _workspace_fingerprint(workspace: str) -> str | None:
     dirs, temp/log files, sensitive names, symlinks, and
     non-regular files are excluded -- the same exclusion contract as the
     Firecracker manifest sync, so sync/temp state alone never counts as
-    a patch. Returns None (never a partial fingerprint) when the tree
-    exceeds the entry/file bounds or cannot be read: a partial map could
-    change spuriously and invent a patch time. Never raises.
-    """
-    try:
-        from app.agent.paths import is_sensitive as _is_sensitive
-    except Exception:
-        return None
-    try:
-        root = os.path.abspath(str(workspace or ""))
-        if not os.path.isdir(root):
-            return None
-        entries: dict[str, tuple[int, int]] = {}
-        for cur, dirs, files in os.walk(root, followlinks=False):
-            kept = []
-            for d in dirs:
-                if d in _FP_EXCLUDE_DIRS or d.endswith(".egg-info"):
-                    continue
-                full_d = os.path.join(cur, d)
-                try:
-                    if os.path.islink(full_d):
-                        continue
-                    if not _stat.S_ISDIR(os.lstat(full_d).st_mode):
-                        continue
-                except OSError:
-                    continue
-                kept.append(d)
-            dirs[:] = kept
-            for name in files:
-                full = os.path.join(cur, name)
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                parts = rel.split("/")
-                if any(p in _FP_EXCLUDE_DIRS for p in parts):
-                    continue
-                if (
-                    name in _FP_EXCLUDE_NAMES
-                    or name.endswith(_FP_EXCLUDE_SUFFIXES)
-                    or name.endswith("~")
-                ):
-                    continue
-                if _is_sensitive(rel):
-                    continue
-                try:
-                    if os.path.islink(full):
-                        continue
-                    st = os.lstat(full)
-                except OSError:
-                    return None
-                if not _stat.S_ISREG(st.st_mode):
-                    continue
-                if st.st_size > _FP_MAX_FILE_BYTES:
-                    return None
-                entries[rel] = (st.st_size, st.st_mtime_ns)
-                if len(entries) > _FP_MAX_FILES:
-                    return None
-        payload = json.dumps(entries, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    except Exception:
-        return None
+    a patch.
 
+    Returns a hash for every valid directory, including an empty one.
+    Returns None ONLY when the tree exceeds the entry/file bounds (a
+    partial map could change spuriously and invent a patch time).
+    Real filesystem errors (missing/unreadable workspace, failed stat)
+    raise instead of being silently converted to None, so a broken
+    workspace cannot masquerade as "no patch ever happened".
+    """
+    from app.agent.paths import is_sensitive as _is_sensitive
+
+    root = os.path.abspath(str(workspace or ""))
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"workspace is not a directory: {root!r}")
+    entries: dict[str, tuple[int, int]] = {}
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        kept = []
+        for d in dirs:
+            if d in _FP_EXCLUDE_DIRS or d.endswith(".egg-info"):
+                continue
+            full_d = os.path.join(cur, d)
+            if os.path.islink(full_d):
+                continue
+            if not _stat.S_ISDIR(os.lstat(full_d).st_mode):
+                continue
+            kept.append(d)
+        dirs[:] = kept
+        for name in files:
+            full = os.path.join(cur, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            parts = rel.split("/")
+            if any(part in _FP_EXCLUDE_DIRS for part in parts):
+                continue
+            if (
+                name in _FP_EXCLUDE_NAMES
+                or name.endswith(_FP_EXCLUDE_SUFFIXES)
+                or name.endswith("~")
+            ):
+                continue
+            if _is_sensitive(rel):
+                continue
+            if os.path.islink(full):
+                continue
+            st = os.lstat(full)  # OSError propagates: no silent None
+            if not _stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size > _FP_MAX_FILE_BYTES:
+                return None
+            entries[rel] = (st.st_size, st.st_mtime_ns)
+            if len(entries) > _FP_MAX_FILES:
+                return None
+    payload = json.dumps(entries, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 def _require(args: dict, *fields: str) -> str | None:
     """Validate required tool args. Returns an ERROR message or None when ok.

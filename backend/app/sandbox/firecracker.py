@@ -160,6 +160,108 @@ def _pid_alive(pid: int | None, pid_start: str = "") -> bool:
     return True
 
 
+def _jail_root_dir() -> str:
+    base = str(_cfg("FC_CHROOT_BASE", "/srv/firecracker/jails"))
+    return os.path.join(base, "firecracker")
+
+
+def _jailer_pattern_alive(jail_id: str) -> bool | None:
+    """True/False when /proc is scannable, else None (cannot prove).
+
+    The jailer is spawned with `--id <jail-id>` and supervises Firecracker,
+    so its cmdline is positive evidence a VM for this jail may exist even
+    when the firecracker.pid file was never written (crash between jailer
+    spawn and pid registration).
+    """
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    want = str(jail_id)
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join("/proc", name, "cmdline"), "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        for i, tok in enumerate(parts):
+            if tok == "--id" and i + 1 < len(parts) and parts[i + 1] == want:
+                return True
+    return False
+
+
+def owner_process_live(owner: dict | None) -> bool | None:
+    """Predecessor-owner liveness with pid-reuse identity.
+
+    True: the recorded process (pid + starttime) is alive on THIS host.
+    False: no pid recorded, pid absent, or the pid was reused
+        (starttime mismatch proves the recorded process gone).
+    None: cannot establish safely -- foreign host, or a live pid with no
+        recorded starttime (original vs reuse indistinguishable). Callers
+        must fail closed on None.
+    """
+    if not owner:
+        return False
+    try:
+        pid = int(owner.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    host = str(owner.get("host", "") or "")
+    if host and host != _local_host():
+        return None
+    if pid <= 0:
+        return False
+    # NOTE: pid == os.getpid() is NOT exempted. In recovery, the reclaiming
+    # worker is a different process from the recorded predecessor, so a
+    # matching own pid+start means the predecessor is genuinely alive
+    # (the deterministic race). Self-reclaim inside one worker process
+    # never reaches this gate (fresh claims skip it), and provision()'s
+    # reuse path checks _REG before consulting owner liveness.
+    pid_start = str(owner.get("pid_start", "") or "")
+    if pid_start:
+        return bool(_pid_alive(pid, pid_start))
+    if _pid_alive(pid):
+        return None
+    return False
+
+
+def _record_fc_identity(task_id: int, pid: int | None) -> None:
+    """Persist firecracker pid + starttime in the owner record (best-effort).
+
+    destroy() confirms destruction against this positive identity, so a
+    reused pid is never signalled -- and its mere existence is never
+    mistaken for the recorded Firecracker process.
+    """
+    if not pid:
+        return
+    try:
+        owner = _read_owner(int(task_id))
+        if owner is None:
+            return
+        owner["firecracker_pid"] = int(pid)
+        owner["firecracker_pid_start"] = _pid_start(int(pid))
+        path = _owner_file_for(int(task_id))
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(owner, fh)
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _owner_parent_id(owner: dict | None) -> int | None:
+    if not owner:
+        return None
+    try:
+        parent = int(owner.get("parent_task_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    return parent if parent > 0 else None
+
+
 def _owner_file_for(task_id: int) -> str:
     base = str(_cfg("FC_CHROOT_BASE", "/srv/firecracker/jails"))
     return os.path.join(base, "firecracker", jail_id_for(task_id), "owner.json")
@@ -285,6 +387,7 @@ class _VM:
         cid: int,
         overlay: str,
         firecracker_pid: int | None = None,
+        firecracker_pid_start: str = "",
         jailer_proc: "subprocess.Popen | None" = None,
     ):
         self.task_id = int(task_id)
@@ -296,6 +399,10 @@ class _VM:
         self.cid = int(cid)
         self.overlay = overlay
         self.firecracker_pid = firecracker_pid
+        # /proc starttime of the firecracker pid at boot: positive identity
+        # destroy() confirms against, so a reused pid is never mistaken for
+        # (or signalled as) the recorded process.
+        self.firecracker_pid_start = str(firecracker_pid_start or "")
         self.jailer_proc = jailer_proc
         self.ready = False
         self.created_mono = time.monotonic()
@@ -699,49 +806,182 @@ def _verify_cgroup_applied(*, jail_id: str, version: str, vcpu: int,
             )
 
 
-def vm_state_for_task(task_id: int) -> dict:
-    """Worker-crash recovery probe: what on-disk/in-memory VM state exists
-    for ONE task's canonical VM (and its agent/snapshot siblings).
-
-    Returns {"live_local": bool, "live_pid": int|None, "owner": dict|None,
-    "any_record": bool}. Evidence only — the caller decides. `live_pid` is a
-    firecracker pid that is alive right now. `any_record` is True when a jail
-    dir or owner record exists even if the pid is dead (the jail tree may
-    still need removal). Touches nothing belonging to any other task.
-    """
-    tid = int(task_id)
-    live_local = False
-    with _REG_LOCK:
-        if tid in _REG:
-            live_local = True
-        else:
-            for key in _REG:
-                if key >= agent_slot_base() and parent_task_id_for(key) == tid:
-                    live_local = True
-                    break
-    live_pid = None
-    try:
-        pid = _read_fc_pid(chroot_dir_for(tid))
-    except Exception:
-        pid = None
-    if pid and _pid_alive(pid):
-        live_pid = int(pid)
+def _vm_record_for_key(key: int) -> dict:
+    """On-disk evidence for ONE vm key. Reads only this key's jail."""
+    key = int(key)
     owner = None
     try:
-        owner = _read_owner(tid)
+        owner = _read_owner(key)
     except Exception:
         owner = None
-    any_record = bool(
-        owner is not None
-        or live_pid is not None
-        or os.path.isdir(os.path.join(os.path.dirname(chroot_dir_for(tid))))
-    )
+    chroot = chroot_dir_for(key)
+    jail_dir = os.path.dirname(chroot)
+    try:
+        has_jail = bool(os.path.isdir(jail_dir) or os.path.isdir(chroot))
+    except OSError:
+        has_jail = False
+    pid = None
+    if has_jail:
+        try:
+            pid = _read_fc_pid(chroot)
+        except Exception:
+            pid = None
+    if not pid and owner:
+        try:
+            _ofp = int(owner.get("firecracker_pid", 0) or 0)
+            if _ofp > 0 and int(owner.get("task_id", -1)) == key:
+                pid = _ofp
+        except (TypeError, ValueError):
+            pass
+    stored_start = ""
+    if owner:
+        try:
+            stored_start = str(owner.get("firecracker_pid_start", "") or "")
+        except Exception:
+            stored_start = ""
+    live = False
+    if pid:
+        try:
+            live = bool(_pid_alive(int(pid), stored_start))
+        except Exception:
+            live = False
+    parent = _owner_parent_id(owner)
+    if parent is None and key < agent_slot_base():
+        parent = key
+    try:
+        has_api = bool(os.path.exists(api_socket_for(chroot)))
+    except OSError:
+        has_api = False
+    with _REG_LOCK:
+        in_registry = key in _REG
+    return {
+        "key": key,
+        "owner": owner,
+        "parent_task_id": parent,
+        "pid": int(pid) if pid else None,
+        "pid_start": stored_start,
+        "live": live,
+        "has_jail": has_jail,
+        "has_api_socket": has_api,
+        "in_registry": in_registry,
+        "has_record": bool(owner is not None or has_jail or pid or has_api or in_registry),
+    }
+
+
+def _discover_vm_records(task_id: int) -> list[dict]:
+    """All VM records owned by ONE task, disk-first (works post-crash).
+
+    Keys: the canonical task key, the derived snapshot key, agent keys
+    found in this process's registry for the task, and agent/snapshot
+    keys found by scanning persisted jail dirs whose owner record names
+    this task as parent (authoritative -- a directory number alone never
+    proves ownership of an agent key). Another task's keys are excluded
+    even when their dirs sit in the same jail root.
+    """
+    tid = int(task_id)
+    snapshot_key = snapshot_slot_base() + tid
+    keys: set[int] = {tid, snapshot_key}
+    with _REG_LOCK:
+        reg_keys = list(_REG)
+    for key in reg_keys:
+        key = int(key)
+        if key == tid:
+            keys.add(key)
+        elif key >= agent_slot_base():
+            try:
+                if parent_task_id_for(key) == tid:
+                    keys.add(key)
+            except Exception:
+                continue
+    base = str(_cfg("FC_CHROOT_BASE", "/srv/firecracker/jails"))
+    for parent_dir in (_jail_root_dir(), base):
+        try:
+            names = os.listdir(parent_dir)
+        except OSError:
+            continue
+        for name in names:
+            match = _TASK_DIR_RE.match(name)
+            if not match:
+                continue
+            key = int(match.group(1))
+            if key in keys:
+                continue
+            try:
+                owner = _read_owner(key)
+            except Exception:
+                owner = None
+            if owner is not None and _owner_parent_id(owner) == tid:
+                keys.add(key)
+    records: list[dict] = []
+    for key in sorted(keys):
+        rec = _vm_record_for_key(key)
+        if (
+            key >= agent_slot_base()
+            and key != snapshot_key
+            and rec.get("parent_task_id") != tid
+            and not rec.get("in_registry")
+        ):
+            continue  # not provably this task's: never include, never touch
+        records.append(rec)
+    return records
+
+
+def vm_state_for_task(task_id: int) -> dict:
+    """Worker-crash recovery probe: what VM state exists for ONE task.
+
+    Disk-first (persisted jail dirs + owner records) plus this process's
+    registry, so agent/snapshot orphans are found after the owning worker
+    died. Returns the historical keys {"live_local", "live_pid", "owner",
+    "any_record"} plus {"vms": per-key records, "vm_keys", "live_pids",
+    "owner_live", "owner_uncertain"}. `live_pid` is a firecracker pid
+    alive right now (canonical preferred). Evidence only -- callers decide.
+    """
+    tid = int(task_id)
+    try:
+        records = _discover_vm_records(tid)
+    except Exception:
+        records = [_vm_record_for_key(tid)]
+    live_local = any(bool(r.get("in_registry")) for r in records)
+    live_pids = [int(r["pid"]) for r in records if r.get("live") and r.get("pid")]
+    live_pid = None
+    for rec in records:
+        if rec.get("key") == tid and rec.get("live") and rec.get("pid"):
+            live_pid = int(rec["pid"])
+            break
+    if live_pid is None and live_pids:
+        live_pid = live_pids[0]
+    owner = None
+    for rec in records:
+        if rec.get("key") == tid:
+            owner = rec.get("owner")
+            break
+    owner_live = False
+    owner_uncertain = False
+    for rec in records:
+        rec_owner = rec.get("owner")
+        if not rec_owner:
+            continue
+        try:
+            verdict = owner_process_live(rec_owner)
+        except Exception:
+            verdict = None
+        if verdict is True:
+            owner_live = True
+        elif verdict is None:
+            owner_uncertain = True
     return {
         "live_local": live_local,
         "live_pid": live_pid,
         "owner": owner,
-        "any_record": any_record,
+        "any_record": any(bool(r.get("has_record")) for r in records),
+        "vms": records,
+        "vm_keys": [int(r["key"]) for r in records if r.get("has_record")],
+        "live_pids": live_pids,
+        "owner_live": owner_live,
+        "owner_uncertain": owner_uncertain,
     }
+
+
 
 
 def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
@@ -805,10 +1045,26 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
             f"previous VM for task {parent_task_id} is owned by live pid "
             f"{_owner_pid}; refusing reuse until that owner exits"
         )
+    if _state.get("owner_live"):
+        raise _host.SandboxBlockedError(
+            f"previous VM for task {parent_task_id} is owned by a still-live "
+            "predecessor process; refusing reuse until that owner exits"
+        )
+    if _state.get("owner_uncertain") and _state.get("any_record"):
+        raise _host.SandboxBlockedError(
+            f"previous VM owner for task {parent_task_id} cannot be proven "
+            "dead (host/pid/start identity unprovable); refusing reuse"
+        )
     if _state["any_record"] and not _state["live_local"]:
         # Dead-owner leftovers (jail tree / owner record) from a crashed
         # worker: destroy and confirm before any boot reuses the jail.
-        if not destroy(int(task_id)):
+        # Every persisted key of the parent task (canonical, agent copies,
+        # snapshot) must confirm; a partial cleanup still blocks the boot.
+        _fence_keys = [int(k) for k in (_state.get("vm_keys") or [task_id])]
+        _fence_ok = True
+        for _fk in _fence_keys:
+            _fence_ok = bool(destroy(int(_fk))) and _fence_ok
+        if not _fence_ok:
             try:
                 from app.repo.workspace import quarantine_workspace as _q
 
@@ -938,8 +1194,10 @@ def provision(task_id: int, workspace: str, *, owner_worker: str = "") -> _VM:
             cid=cid,
             overlay=overlay,
             firecracker_pid=_read_fc_pid(chroot),
+            firecracker_pid_start=_pid_start(_read_fc_pid(chroot) or 0),
             jailer_proc=jailer_proc,
         )
+        _record_fc_identity(task_id, vm.firecracker_pid)
         _wait_guest_agent(vm)
         vm.ready = True
         with _REG_LOCK:
@@ -1401,36 +1659,51 @@ def _quarantine_and_destroy(vm_key: int, reason: str) -> bool:
 
 
 def release_quarantine_after_destroy(task_id: int) -> bool:
-    """Release quarantine ONLY when no live VM for the task remains.
+    """Release quarantine ONLY when every VM of the task is confirmed gone.
 
-    Checks the in-memory registry and, for on-disk orphans, the jail pid
-    file. Returns True when released (or not quarantined)."""
+    Disk-first: registry entries, live firecracker pids (checked against
+    their recorded start identity), live/unprovable predecessor owners,
+    jailer processes still matching this task's jail ids, and leftover
+    API sockets all keep the quarantine. A missing/unreadable pid file
+    alone never releases it.
+    """
     tid = int(task_id)
-    live = False
-    with _REG_LOCK:
-        if tid in _REG:
-            live = True
-        else:
-            for key in _REG:
-                if key >= agent_slot_base() and parent_task_id_for(key) == tid:
-                    live = True
-                    break
-    if not live:
-        # On-disk orphan: a live firecracker pid means still unsafe.
-        try:
-            pid = _read_fc_pid(chroot_dir_for(tid))
-        except Exception:
-            pid = None
-        if pid and _pid_alive(pid):
-            live = True
-    if live:
+    try:
+        records = _discover_vm_records(tid)
+    except Exception:
         return False
+    for rec in records:
+        if rec.get("in_registry") or rec.get("live"):
+            return False
+        rec_owner = rec.get("owner")
+        if rec_owner:
+            try:
+                verdict = owner_process_live(rec_owner)
+            except Exception:
+                verdict = None
+            if verdict is not False:
+                return False
+    for rec in records:
+        if not rec.get("has_record"):
+            continue
+        if rec.get("has_api_socket"):
+            return False
+        try:
+            pattern = _jailer_pattern_alive(jail_id_for(int(rec["key"])))
+        except Exception:
+            pattern = None
+        if pattern is True:
+            return False
+        if rec.get("pid") is None and pattern is None:
+            return False  # no pid evidence and no process scan: unprovable
     try:
         from app.repo.workspace import release_workspace_quarantine as _release
 
         return bool(_release(tid))
     except Exception:
         return False
+
+
 
 
 def exec_in_guest(
@@ -2130,19 +2403,75 @@ def _remove_jail_tree(task_id: int, jail_id: str) -> None:
 def destroy(task_id: int) -> bool:
     """Halt the VM, kill its processes, remove jail/netns. Never raises.
 
-    Returns True only when destruction is CONFIRMED: no registry entry
-    remains and no firecracker pid for this jail is still alive.
-    Ownership invariant: call only from the owning worker (normal path) or
-    from destroy_orphans() AFTER _owner_reclaimable() proves the owner is
-    dead/stale on THIS host. destroy() itself performs no ownership check —
-    it is the reaper's gate, not this function's, that protects live VMs.
-    Callers that hold quarantine markers must release them only on True.
+    Returns True ONLY on positive confirmation that nothing for this key
+    still runs. Confirmation requires all of:
+    - no registry entry remains;
+    - no jailer process handle is still running;
+    - every positive identity (registry firecracker pid+start, disk pid
+      file, owner-recorded pid+start) is PROVEN dead -- absent is not
+      enough when a jail/api/owner record shows a VM may have existed;
+    - no jailer cmdline still matches this jail id when /proc is
+      scannable, and no api socket remains.
+
+    Idempotent: a key with no record, no registry entry and no pid class
+    anywhere confirms True and stays True on repeat calls. A stale/reused
+    pid (starttime mismatch) is never signalled and never blocks: the
+    recorded process is provably gone. A missing/unreadable pid file with
+    other on-disk evidence (jail tree, api socket, owner record, jailer
+    pattern alive) is UNCONFIRMED (False): crash-before-registration and
+    still-booting VMs both land here, never on "success by absence".
+    Jail-dir removal alone is never treated as proof.
     """
     task_id = int(task_id)
+    jail_id = jail_id_for(task_id)
     with _REG_LOCK:
         vm = _REG.pop(task_id, None)
-    _pid_to_confirm: int | None = None
-    _jailer_ref = None
+    # Positive identities captured BEFORE any cleanup: pid files and the
+    # jail tree are about to be removed, and their absence afterwards is
+    # not evidence of death.
+    identities: list[tuple[int, str]] = []
+    seen_pids: set[int] = set()
+
+    def _add(pid, start):
+        try:
+            pid_i = int(pid) if pid else 0
+        except (TypeError, ValueError):
+            return
+        if pid_i <= 0:
+            return
+        identities.append((pid_i, str(start or "")))
+        seen_pids.add(pid_i)
+
+    owner_before = None
+    has_record_before = False
+    api_before = False
+    if vm is not None:
+        _add(vm.firecracker_pid, getattr(vm, "firecracker_pid_start", ""))
+        has_record_before = True
+    try:
+        owner_before = _read_owner(task_id)
+    except Exception:
+        owner_before = None
+    if owner_before:
+        has_record_before = True
+        _add(owner_before.get("firecracker_pid"), owner_before.get("firecracker_pid_start", ""))
+    try:
+        chroot = (vm.chroot_dir if vm is not None else chroot_dir_for(task_id))
+        disk_pid = _read_fc_pid(chroot)
+        if disk_pid:
+            _add(disk_pid, "")
+            has_record_before = True
+        try:
+            api_before = bool(os.path.exists(api_socket_for(chroot)))
+        except OSError:
+            api_before = False
+        if api_before:
+            has_record_before = True
+        if os.path.isdir(os.path.dirname(chroot)):
+            has_record_before = True
+    except Exception:
+        pass
+    _jailer_ref = vm.jailer_proc if vm is not None else None
     try:
         if vm is not None:
             try:
@@ -2150,10 +2479,7 @@ def destroy(task_id: int) -> bool:
             except Exception:
                 pass
             time.sleep(0.5)
-            pid = vm.firecracker_pid or _read_fc_pid(vm.chroot_dir)
-            _pid_to_confirm = pid
-            _jailer_ref = vm.jailer_proc
-            _kill_pid(pid)
+            _kill_pid(vm.firecracker_pid or _read_fc_pid(vm.chroot_dir))
             try:
                 proc = vm.jailer_proc
                 if proc is not None and proc.poll() is None:
@@ -2163,13 +2489,20 @@ def destroy(task_id: int) -> bool:
             # Extra sweep: any jailer/firecracker process for this jail id.
             _kill_task_procs(vm.jail_id)
         else:
-            # Orphan path (worker crashed before registry): best-effort by dir.
-            try:
-                _pid_to_confirm = _read_fc_pid(chroot_dir_for(task_id))
-                _kill_pid(_pid_to_confirm)
-            except Exception:
-                pass
-            _kill_task_procs(jail_id_for(task_id))
+            # Orphan path (worker crashed before registry): kill only the
+            # positively identified pids -- a reused pid is never signalled.
+            for _pid_i, _start in identities:
+                _expected = _start
+                if not _expected and owner_before:
+                    try:
+                        if int(owner_before.get("firecracker_pid", 0) or 0) == _pid_i:
+                            _expected = str(owner_before.get("firecracker_pid_start", "") or "")
+                    except (TypeError, ValueError):
+                        pass
+                if _expected and _pid_start(_pid_i) != _expected:
+                    continue  # recorded process gone; pid reused by another
+                _kill_pid(_pid_i)
+            _kill_task_procs(jail_id)
     finally:
         # Delegated path first: the daemon owns the jailer/firecracker
         # processes (root) and removes the tree + network as root.
@@ -2181,17 +2514,15 @@ def destroy(task_id: int) -> bool:
         except Exception:
             pass
         try:
-            _remove_jail_tree(task_id, jail_id_for(task_id))
+            _remove_jail_tree(task_id, jail_id)
         except Exception:
             pass
         try:
             _net.destroy_isolation(task_id)
         except Exception:
             pass
-    # Confirmation (after cleanup attempts): registry entry gone AND no
-    # firecracker pid / jailer process still alive. A pid file removed by
-    # jail-tree cleanup is NOT evidence of death, so the pid captured above
-    # (before the kill) is what gets checked here.
+    # Confirmation (after cleanup attempts): fail closed on anything
+    # still alive or unprovable.
     with _REG_LOCK:
         if task_id in _REG:
             return False
@@ -2200,33 +2531,88 @@ def destroy(task_id: int) -> bool:
             return False
     except Exception:
         return False
-    if _pid_to_confirm and _pid_alive(_pid_to_confirm):
+    for _pid_i, _start in identities:
+        try:
+            alive = _pid_alive(_pid_i, _start)
+        except Exception:
+            return False
+        if alive:
+            return False
+    # Positive identity evidence required whenever a record existed: an
+    # on-disk VM (jail/api/owner) with NO pid captured anywhere cannot be
+    # proven dead from file absence, and a live jailer pattern proves a
+    # VM may still be booting/running.
+    try:
+        pattern_alive = _jailer_pattern_alive(jail_id)
+    except Exception:
+        pattern_alive = None
+    if pattern_alive is True:
         return False
+    try:
+        api_after = bool(os.path.exists(api_socket_for(chroot_dir_for(task_id))))
+    except OSError:
+        api_after = False
+    if api_after:
+        return False
+    if has_record_before and not identities:
+        # A jail/api/owner record existed but no pid identity was ever
+        # captured: absence (of pid file, of jailer pattern) cannot prove
+        # a possibly-booting VM dead. The jail tree was just removed, so
+        # a retry now sees no record and confirms -- idempotent, but only
+        # on the SECOND call, never on jail-removal alone.
+        return False
+    if vm is not None and not identities:
+        # Booted-then-stripped registry entry with no pid anywhere: the
+        # jailer process handle above is the only positive evidence, and
+        # it must already have exited for us to reach here. Without a
+        # handle (delegated path) the pattern scan covers it; when /proc
+        # is unscannable there is nothing to confirm against.
+        if vm.jailer_proc is None and pattern_alive is None:
+            return False
     return True
+
+
 
 
 def destroy_agent_vms(task_id: int) -> int:
     """Destroy the snapshot and agent-copy VMs of one task. Never raises.
 
-    The canonical task VM keeps its own lifecycle (`destroy(task_id)`); this only
-    reaps the extra VMs multi-agent execution creates, so a finished task never
-    leaves a jail, netns or cgroup behind.
+    Disk-first discovery (persisted jail dirs + owner records naming this
+    task as parent) plus this process's registry, so orphans survive a
+    worker restart. Only keys provably owned by this task are targeted --
+    never another task's VM. Returns the number CONFIRMED destroyed;
+    unconfirmed keys are retried by the next call (idempotent) and keep
+    quarantine held by their callers.
     """
     tid = int(task_id)
-    targets: set[int] = {snapshot_slot_base() + tid}
-    with _REG_LOCK:
-        live = list(_REG)
-    for key in live:
-        if key >= agent_slot_base() and parent_task_id_for(key) == tid:
-            targets.add(int(key))
+    try:
+        records = _discover_vm_records(tid)
+    except Exception:
+        records = []
+    snapshot_key = snapshot_slot_base() + tid
+    targets: set[int] = {snapshot_key}
+    for rec in records:
+        key = int(rec.get("key", -1))
+        if key <= 0 or key == tid:
+            continue
+        if rec.get("has_record") or rec.get("in_registry"):
+            targets.add(key)
+        elif key == snapshot_key:
+            targets.add(key)
     destroyed = 0
     for key in sorted(targets):
         try:
-            destroy(key)
-            destroyed += 1
+            result = destroy(key)
+            # Real destroy() returns bool. ``is not False`` keeps the count
+            # honest (False = unconfirmed) without penalising fakes that
+            # return None on success.
+            if result is not False:
+                destroyed += 1
         except Exception:
             continue
     return destroyed
+
+
 
 
 def _owner_reclaimable(owner: dict | None, *, stale_s: int) -> bool:

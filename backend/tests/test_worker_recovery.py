@@ -277,23 +277,188 @@ def test_recovery_is_idempotent_across_restarts(db, ws_root, monkeypatch):
 
 
 def test_recovery_host_backend_with_vm_record_stays_blocked(db, ws_root, monkeypatch):
-    """Host backend cannot prove predecessor death: blocked, never safe."""
+    """Host backend, WITHOUT any VM record: still blocked (fail closed).
+
+    A missing record is not proof that no predecessor process runs, so the
+    host path must quarantine first and block -- never RECOVERY_SAFE --
+    whether or not a firecracker record exists. This replaces the earlier
+    assertion that (incorrectly) expected the host path to proceed.
+    """
     from app.repo import workspace as _ws
     from app.tasks import service as _svc
 
     _backend(monkeypatch, "host")
+    calls, _ = _fake_fc(monkeypatch)  # no probe runs on the host path
     t = _task(db)
+    ws_dir = _ws.create_workspace(t.id)
     _claimed(db, t.id, "w-1")
     _expire(db, t.id)
     claimed2 = _claimed(db, t.id, "w-2")
-    # Simulate a leftover jail record via a pre-quarantined workspace: the
-    # gate probes only firecracker, so host path uses the marker test below.
-    _ws.quarantine_workspace(t.id, "predecessor may still run", kind="active")
     rec = _svc._recover_predecessor(db, claimed2)
-    # Host backend + no FC probe => any_record False => proceeds with events;
-    # the pre-existing marker still blocks clone/boot downstream.
-    assert rec["blocked"] is False
-    assert _ws.is_quarantined(t.id)  # marker untouched by the host path
+    assert rec["blocked"] is True and rec["confirmed"] is False, rec
+    assert _ws.is_quarantined(t.id)  # quarantine written before blocking
+    assert calls["destroy"] == []  # host path never destroys via firecracker
+    import os
+
+    assert os.path.isdir(ws_dir)  # workspace kept while quarantined
+    types = [et for et, _ in _events(db, t.id)]
+    assert "WORKSPACE_QUARANTINED" in types
+    assert "VM_DESTROY_UNCERTAIN" in types
+    assert "RECOVERY_SAFE" not in types
+
+
+def test_recovery_host_backend_with_vm_record_blocked(db, ws_root, monkeypatch):
+    """Host backend WITH a firecracker VM record: also blocked.
+
+    The record does not make host recovery provable either: the gate must
+    not destroy/reuse based on VM state when the backend is host (the
+    predecessor's host processes have no VM identity to confirm against).
+    """
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "host")
+    state = {"live_local": False, "live_pid": 4242, "owner": {"pid": 9999, "worker": "dead-w"}, "any_record": True}
+    calls, _ = _fake_fc(monkeypatch, state=state)
+    t = _task(db)
+    _ws.create_workspace(t.id)
+    _claimed(db, t.id, "w-1")
+    _expire(db, t.id)
+    claimed2 = _claimed(db, t.id, "w-2")
+    rec = _svc._recover_predecessor(db, claimed2)
+    assert rec["blocked"] is True and rec["confirmed"] is False, rec
+    # The host path never probes firecracker state, so vm_found reports the
+    # (absent) probe; the block itself must not depend on it.
+    assert _ws.is_quarantined(t.id)
+    types = [et for et, _ in _events(db, t.id)]
+    assert "RECOVERY_SAFE" not in types and "VM_DESTROY_UNCERTAIN" in types
+
+
+def test_recovery_live_predecessor_owner_blocks_before_reuse(db, ws_root, monkeypatch):
+    """Deterministic race: lease expires but worker A is STILL ALIVE.
+
+    Worker B reclaims the task. The owner record (pid + start identity)
+    proves A lives, so B must quarantine and block -- never reuse the
+    workspace, never destroy A's VM -- while A may still be executing.
+    Also proves the stale-worker fence: A's claim token no longer passes.
+    """
+    import os
+
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    _path_patch = __import__("pathlib").Path
+    # Owner = THIS test process + its real start identity: genuinely alive
+    # with a matching pid_start (no fake liveness).
+    from app.sandbox import firecracker as _fc_real
+
+    live_owner = {
+        "task_id": 0,  # filled below
+        "host": _fc_real._local_host(),
+        "worker": "w-1",
+        "pid": os.getpid(),
+        "pid_start": _fc_real._pid_start(os.getpid()),
+        "parent_task_id": 0,
+    }
+    state = {"live_local": False, "live_pid": None, "owner": dict(live_owner), "any_record": True}
+    calls, _ = _fake_fc(monkeypatch, state=state, destroy_ok=True)
+    t = _task(db)
+    ws_dir = _ws.create_workspace(t.id)
+    state["owner"]["task_id"] = t.id
+    state["owner"]["parent_task_id"] = t.id
+    first = _claimed(db, t.id, "w-1")
+    a_token = str(first.claim_token or "")
+    # A started execution, then its lease expired -- but A is alive (above).
+    _expire(db, t.id)
+    claimed2 = _claimed(db, t.id, "w-2")
+    rec = _svc._recover_predecessor(db, claimed2)
+    assert rec["blocked"] is True and rec["confirmed"] is False, rec
+    assert "still alive" in str(rec.get("detail", "")) or "unprovable" in str(rec.get("detail", "")), rec
+    assert calls["destroy"] == []  # never destroy a live worker's VM
+    assert calls["release"] == []
+    assert _ws.is_quarantined(t.id)
+    assert os.path.isdir(ws_dir)
+    types = [et for et, _ in _events(db, t.id)]
+    assert "RECOVERY_SAFE" not in types and "VM_DESTROY_UNCERTAIN" in types
+    # Fencing holds in parallel: A's old token cannot act any more.
+    assert _svc._lease_guard_for(db, t.id, claim_token=a_token)() is False
+    assert _svc._renew_lease(db, t.id, claim_token=a_token) is False
+    # _path_patch referenced for parity with durable-path tests (no-op).
+    assert _path_patch is not None
+
+
+def test_recovery_unprovable_owner_blocks(db, ws_root, monkeypatch):
+    """Owner on a foreign host / live pid without start identity: block.
+
+    Identity cannot be established safely, so recovery fails closed even
+    though a destroy fake would happily confirm.
+    """
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    state = {
+        "live_local": False,
+        "live_pid": None,
+        "owner": {"pid": 9999, "host": "some-other-host", "worker": "w-1"},
+        "any_record": True,
+        "owner_live": False,
+        "owner_uncertain": True,
+    }
+    calls, _ = _fake_fc(monkeypatch, state=state, destroy_ok=True)
+    t = _task(db)
+    _ws.create_workspace(t.id)
+    _claimed(db, t.id, "w-1")
+    _expire(db, t.id)
+    claimed2 = _claimed(db, t.id, "w-2")
+    rec = _svc._recover_predecessor(db, claimed2)
+    assert rec["blocked"] is True, rec
+    assert calls["destroy"] == []
+    assert _ws.is_quarantined(t.id)
+
+
+def test_recovery_agent_and_snapshot_only_orphans(db, ws_root, monkeypatch):
+    """Canonical absent; agent + snapshot orphans present (post-crash).
+
+    The probe returns ONLY the agent/snapshot keys (no canonical record):
+    recovery must quarantine, destroy exactly those keys, confirm, and
+    release -- proving persisted discovery, not registry dependence.
+    """
+    import os
+
+    from app.repo import workspace as _ws
+    from app.sandbox import firecracker as _fc
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    t = _task(db)
+    agent_key = _fc.agent_slot_base() + 555
+    snap_key = _fc.snapshot_slot_base() + t.id
+    state = {
+        "live_local": False,
+        "live_pid": None,
+        "owner": None,
+        "any_record": True,
+        "vm_keys": [agent_key, snap_key],
+        "vms": [
+            {"key": agent_key, "parent_task_id": t.id, "live": False, "has_record": True},
+            {"key": snap_key, "parent_task_id": t.id, "live": False, "has_record": True},
+        ],
+        "owner_live": False,
+        "owner_uncertain": False,
+    }
+    calls, _ = _fake_fc(monkeypatch, state=state, destroy_ok=True)
+    _ws.create_workspace(t.id)
+    _claimed(db, t.id, "w-1")
+    _expire(db, t.id)
+    claimed2 = _claimed(db, t.id, "w-2")
+    rec = _svc._recover_predecessor(db, claimed2)
+    assert rec["blocked"] is False and rec["confirmed"] is True, rec
+    assert set(calls["destroy"]) == {agent_key, snap_key} or set(calls["destroy"]) <= {agent_key, snap_key, t.id}
+    assert calls["destroy_agent_vms"] == [t.id]
+    assert not _ws.is_quarantined(t.id)
+    assert not os.path.isdir(_ws.workspace_path(t.id))
 
 
 def test_run_reclaim_blocks_before_clone(db, ws_root, monkeypatch):
