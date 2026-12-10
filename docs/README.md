@@ -88,6 +88,7 @@ Start here, then follow the path that matches your role.
 - [Troubleshooting](operations/troubleshooting.md) — symptom → cause → fix
 - [Backup and recovery](operations/backup-and-recovery.md) — data, workspaces, disaster paths
 - [Scaling and capacity](operations/scaling-and-capacity.md) — concurrency, workers, resource math
+- [Batched execution](operations/batched-execution.md) — the off-by-default `execute_code` tool, its bounds and how to enable it
 - [Known limitations](operations/known-limitations.md) — gaps, unverified behaviour, residual risk
 
 ## Archived material

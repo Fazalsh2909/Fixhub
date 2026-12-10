@@ -77,6 +77,10 @@ Every setting in `backend/app/config.py`, with its default and the service that 
 | `LLM_MAX_READS_PER_PATH` | `4` | Distinct reads of one path |
 | `TOOL_OUTPUT_MAX_BYTES` | `20000` | Tool/sandbox output cap |
 | `COMMAND_TIMEOUT_S` | `180` | One command |
+| `BATCHED_EXECUTION_ENABLED` | `0` | `1` exposes `execute_code` to the model (see [Batched execution](../operations/batched-execution.md)) |
+| `EXECUTE_CODE_MAX_TIMEOUT_S` | `180` | Per-script timeout ceiling |
+| `EXECUTE_CODE_MAX_BYTES` | `50000` | Model-facing script output cap |
+| `EXECUTE_CODE_MAX_SCRIPT_CHARS` | `20000` | Script input size cap |
 
 ## Usage limits
 

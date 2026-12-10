@@ -475,6 +475,22 @@ def _bash_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def _count_statements(script: str) -> int:
+    """Approximate statement count for observability only.
+
+    One non-blank, non-comment line counts as one statement. Multi-line
+    constructs can under- or over-count, so this is an ESTIMATE recorded in
+    the tool event; it never decides success, scoring or publishing.
+    """
+    count = 0
+    for line in str(script or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        count += 1
+    return count
+
+
 def _build_execute_code_command(language: str, code: str) -> str:
     """Build the shell command for one `execute_code` script.
 
@@ -526,6 +542,7 @@ def execute_code(
     cwd: str = ".",
     timeout_seconds: int | None = None,
     is_cancelled=None,
+    max_timeout_s: int | None = None,
 ) -> str:
     """Run one bounded bash or python script inside the task workspace.
 
@@ -535,6 +552,11 @@ def execute_code(
     caller that bypasses the schema filter cannot run a script. Output is
     head/tail bounded to `EXECUTE_CODE_MAX_BYTES` so a noisy script cannot
     flood model context; the sandbox already caps each stream.
+
+    `max_timeout_s` (keyword-only in practice) is the runtime the CALLER still
+    has left (the agent deadline). The agent loop passes it so a script can
+    never outlive the task's runtime budget; the tighter of it,
+    `EXECUTE_CODE_MAX_TIMEOUT_S` and `COMMAND_TIMEOUT_S` wins.
     """
     if not _batched_enabled():
         return (
@@ -569,6 +591,19 @@ def execute_code(
     timeout = min(max_timeout, cmd_timeout)
     if requested is not None:
         timeout = min(timeout, max(1, requested))
+    if max_timeout_s is not None:
+        try:
+            runtime_left = int(max_timeout_s)
+        except (TypeError, ValueError):
+            return "ERROR: max_timeout_s must be an integer number of seconds"
+        if runtime_left <= 0:
+            # The run is out of time. Report it instead of starting a script
+            # that would be killed at once (and could report a false timeout).
+            return (
+                "ERROR: agent runtime budget is exhausted; no script can run. "
+                "Stop now and report what you have."
+            )
+        timeout = min(timeout, max(1, runtime_left))
     command = _build_execute_code_command(lang, script)
     if _use_firecracker() and _is_raw_git(command):
         return (
@@ -585,8 +620,14 @@ def execute_code(
     except Exception as exc:
         return f"ERROR: blocked: {exc}"
     rendered = _format_command_result(res)
+    # Operational metadata only: sizes and an estimated statement count.
+    # Never script text, never file bodies, never the environment.
+    output_bytes = len(rendered.encode("utf-8", "replace"))
     label = (
         f"language: {lang}\n"
+        f"statements: {_count_statements(script)}\n"
+        f"script_chars: {len(script)}\n"
+        f"output_bytes: {output_bytes}\n"
         f"cancelled: {'true' if getattr(res, 'cancelled', False) else 'false'}\n"
         f"cancelled_uncertain: {'true' if getattr(res, 'cancelled_uncertain', False) else 'false'}\n"
         f"truncated: {'true' if res.truncated else 'false'}\n"
@@ -604,6 +645,10 @@ def execute_code(
             + (rendered[-tail:] if tail else "")
         )
         label = label.replace("truncated: false", "truncated: true")
+        label = label.replace(
+            f"output_bytes: {output_bytes}",
+            f"output_bytes: {len(rendered.encode('utf-8', 'replace'))}",
+        )
     return label + rendered
 
 

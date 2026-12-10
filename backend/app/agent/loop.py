@@ -510,6 +510,13 @@ def run_agent(
                 _kwargs: dict = {}
                 if is_cancelled is not None and _call_accepts_cancel(_execute):
                     _kwargs["is_cancelled"] = _cancelled
+                # A batched script may run for minutes; it must never outlive
+                # the task's runtime budget. The deadline is threaded into the
+                # tool so its timeout is clamped to the time actually left.
+                if deadline_mono is not None and _accepts_kwarg(
+                    _execute, "deadline_mono"
+                ):
+                    _kwargs["deadline_mono"] = deadline_mono
                 _raw_result = (
                     cached
                     if cached is not None
@@ -1359,8 +1366,8 @@ def _require(args: dict, *fields: str) -> str | None:
     return None
 
 
-def _call_accepts_cancel(fn) -> bool:
-    """True when `fn` accepts an `is_cancelled` kwarg (or **kwargs).
+def _accepts_kwarg(fn, name: str) -> bool:
+    """True when `fn` accepts keyword `name` (or **kwargs).
 
     Signature inspection, never try/except-and-retry: a TypeError raised
     INSIDE a tool after it already ran a script must never cause the
@@ -1370,12 +1377,24 @@ def _call_accepts_cancel(fn) -> bool:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    if "is_cancelled" in params:
+    if name in params:
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def _execute(workspace: str, name: str, args: dict, policy=None, is_cancelled=None) -> str:
+def _call_accepts_cancel(fn) -> bool:
+    """True when `fn` accepts an `is_cancelled` kwarg (or **kwargs)."""
+    return _accepts_kwarg(fn, "is_cancelled")
+
+
+def _execute(
+    workspace: str,
+    name: str,
+    args: dict,
+    policy=None,
+    is_cancelled=None,
+    deadline_mono: float | None = None,
+) -> str:
     """Dispatch one tool call, after the (optional) agent permission check.
 
     `policy` is only passed by the multi-agent runtime; the single-agent path
@@ -1386,6 +1405,10 @@ def _execute(workspace: str, name: str, args: dict, policy=None, is_cancelled=No
     older callers that pass only three positional args keep working.
     Existing test monkeypatches stub `_execute` with a 3-arg lambda, so the
     loop calls it with the extra kwarg only when a cancel callable exists.
+    `deadline_mono` (optional monotonic task deadline) bounds an
+    `execute_code` script's timeout to the runtime actually left, so one
+    batched script cannot consume a budget the loop would otherwise guard
+    between calls.
     """
     if policy is not None:
         refusal = policy.check(name, args if isinstance(args, dict) else {})
@@ -1434,6 +1457,18 @@ def _execute(workspace: str, name: str, args: dict, policy=None, is_cancelled=No
             except (TypeError, ValueError):
                 timeout_val = None
             _code_kwargs: dict = {}
+            if deadline_mono is not None and _accepts_kwarg(fn, "max_timeout_s"):
+                try:
+                    remaining = float(deadline_mono) - time.monotonic()
+                except (TypeError, ValueError):
+                    remaining = None
+                if remaining is not None:
+                    if remaining <= 0:
+                        return (
+                            "ERROR: agent runtime budget is exhausted; no script "
+                            "can run. Stop now and report what you have."
+                        )
+                    _code_kwargs["max_timeout_s"] = max(1, int(remaining))
             if _call_accepts_cancel(fn):
                 _code_kwargs["is_cancelled"] = is_cancelled
             return fn(
@@ -1472,9 +1507,10 @@ def _parse_command_result(text: str) -> dict:
     """Structured fields from our own stable rendering (tools._format_command_result).
 
     Returns {} when the text is not a command result (e.g. ERROR lines).
-    `execute_code` prepends a label block (language/cancelled/truncated/
-    timeout_seconds) before the same exit_code block; the leading-label
-    case is accepted here so script outcomes parse identically.
+    `execute_code` prepends a label block (language/statements/script_chars/
+    output_bytes/cancelled/truncated/timeout_seconds) before the same
+    exit_code block; the leading-label case is accepted here so script
+    outcomes parse identically.
     """
     marker = text.find("exit_code:")
     if marker < 0 or (marker and not text.startswith("language: ")):
@@ -1505,6 +1541,18 @@ def _parse_command_result(text: str) -> dict:
     m = re.search(r"^language:\s*(bash|python)\s*$", text, re.MULTILINE)
     if m:
         out["language"] = m.group(1)
+    # Bounded execution metadata (never the script text). `statements` is an
+    # estimate of the batched operation count; `output_bytes` is what the
+    # model received.
+    m = re.search(r"^statements:\s*(\d+)\s*$", text, re.MULTILINE)
+    if m:
+        out["statements"] = int(m.group(1))
+    m = re.search(r"^script_chars:\s*(\d+)\s*$", text, re.MULTILINE)
+    if m:
+        out["script_chars"] = int(m.group(1))
+    m = re.search(r"^output_bytes:\s*(\d+)\s*$", text, re.MULTILINE)
+    if m:
+        out["output_bytes"] = int(m.group(1))
     return out
 
 

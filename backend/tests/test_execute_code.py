@@ -276,9 +276,146 @@ def test_budget_counts_execute_code_as_command():
     assert abs(snap["script_time_s"] - 1.25) < 1e-9
 
 
+def test_script_size_limit_rejected(batched_on, ws, monkeypatch):
+    monkeypatch.setattr(_settings, "EXECUTE_CODE_MAX_SCRIPT_CHARS", 40)
+    out = _t.execute_code(ws, "python", "print('xxxxxxxxxx')\n" * 5)
+    assert out.startswith("ERROR") and "size limit" in out
+
+
+def test_dispatches_through_active_sandbox_backend(batched_on, ws, monkeypatch):
+    """The script routes through app.sandbox.backend.run_command with the
+    clamped timeout, the cwd and the cancel callable -- never another path."""
+    from app.sandbox import backend as _be
+
+    seen = {}
+
+    def fake_dispatch(workspace, command, timeout_s=None, cwd=".", is_cancelled=None):
+        seen.update(
+            workspace=workspace, command=command, timeout_s=timeout_s,
+            cwd=cwd, is_cancelled=is_cancelled,
+        )
+        return _be.ExecResult(
+            exit_code=0, stdout="routed", stderr="", cwd=cwd, duration_ms=5
+        )
+
+    monkeypatch.setattr(_be, "run_command", fake_dispatch)
+    flag = lambda: False  # noqa: E731
+    out = _t.execute_code(
+        ws, "python", "print(1)", timeout_seconds=7, is_cancelled=flag
+    )
+    assert seen["workspace"] == ws
+    assert seen["cwd"] == "."
+    assert seen["timeout_s"] == 7
+    assert seen["is_cancelled"] is flag
+    assert "routed" in out and "exit_code: 0" in out
+
+
+def test_sandbox_unavailable_fails_closed(batched_on, ws, monkeypatch):
+    """A backend that cannot execute is a BLOCKED error; the script never
+    runs anywhere else and leaves no workspace change."""
+    from app.sandbox import backend as _be
+
+    def unavailable(*a, **kw):
+        raise _be.SandboxUnavailable("no live microVM")
+
+    monkeypatch.setattr(_be, "run_command", unavailable)
+    out = _t.execute_code(ws, "python", "open('escaped.txt','w').write('x')")
+    assert out.startswith("ERROR: blocked") and "microVM" in out
+    assert not os.path.exists(os.path.join(ws, "escaped.txt"))
+
+
+def test_guest_blocked_error_fails_closed(batched_on, ws, monkeypatch):
+    from app.sandbox import backend as _be
+    from app.sandbox import sandbox as _sb
+
+    def blocked(*a, **kw):
+        raise _sb.SandboxBlockedError("guest unreachable")
+
+    monkeypatch.setattr(_be, "run_command", blocked)
+    out = _t.execute_code(ws, "bash", "echo hi")
+    assert out.startswith("ERROR: blocked") and "guest unreachable" in out
+
+
+def test_runtime_budget_clamps_and_exhausted(batched_on, ws):
+    out = _t.execute_code(ws, "python", "print('quick')", max_timeout_s=3)
+    assert "timeout_seconds: 3" in out and "exit_code: 0" in out
+    out2 = _t.execute_code(ws, "python", "print('nope')", max_timeout_s=0)
+    assert out2.startswith("ERROR") and "budget" in out2
+    assert _t.execute_code(ws, "python", "print(1)", max_timeout_s="soon").startswith(
+        "ERROR"
+    )
+
+
+def test_loop_execute_clamps_to_agent_deadline(batched_on, ws):
+    """A batched script is bounded by the runtime the run has left."""
+    import re
+    import time as _time
+    from app.agent import loop as _loop
+
+    out = _loop._execute(
+        ws,
+        "execute_code",
+        {"language": "python", "code": "print('bounded')"},
+        deadline_mono=_time.monotonic() + 3.0,
+    )
+    m = re.search(r"^timeout_seconds: (\d+)$", out, re.MULTILINE)
+    assert m, out
+    assert 1 <= int(m.group(1)) <= 3, out
+
+    out2 = _loop._execute(
+        ws,
+        "execute_code",
+        {"language": "python", "code": "print('too late')"},
+        deadline_mono=_time.monotonic() - 1.0,
+    )
+    assert out2.startswith("ERROR") and "budget" in out2
+
+
+def test_event_metadata_statements_and_bytes(batched_on, ws):
+    """Operation count, script size and output bytes are recorded; the script
+    text itself is never part of the event metadata."""
+    from app.agent.loop import _parse_command_result
+
+    script = "print('a')\nprint('b')\n"
+    out = _t.execute_code(ws, "python", script)
+    assert "statements: 2" in out
+    meta = _parse_command_result(out)
+    assert meta["statements"] == 2
+    assert meta["script_chars"] == len(script)
+    assert meta["output_bytes"] > 0
+    assert meta["exit_code"] == 0
+    assert "print('a')" not in str(meta)
+
+
+def test_failed_script_is_not_a_success_event(ws, batched_on, monkeypatch):
+    """A non-zero script must not count as a successful action or a patch."""
+    from app.agent import loop as _loop
+    from app.llm.client import AssistantMessage, ToolCall
+
+    queue = [
+        AssistantMessage("", [ToolCall(id="f1", name="execute_code", arguments={
+            "language": "python", "code": "raise SystemExit(4)"})]),
+        AssistantMessage("reported: the script failed with exit code 4", []),
+    ]
+
+    monkeypatch.setattr(
+        _loop._llm, "chat_completion", lambda *a, **k: queue.pop(0)
+    )
+    monkeypatch.setattr(_loop._llm, "_active", lambda: ("", "stub", "test-model"))
+    result = _loop.run_agent(
+        workspace=ws, trigger_type="issue", repository="acme/repo"
+    )
+    assert result.failed_tool_calls == 1
+    ev = [e for e in result.events if e.get("tool") == "execute_code"][0]
+    assert ev["ok"] is False and ev["exit_code"] == 4
+    assert result.time_to_first_patch_s is None
+
+
 def test_concurrent_workspaces_isolated(batched_on, tmp_path):
-    a = tmp_path / "a"; a.mkdir()
-    b = tmp_path / "b"; b.mkdir()
+    a = tmp_path / "a"
+    a.mkdir()
+    b = tmp_path / "b"
+    b.mkdir()
     _t.execute_code(str(a), "python", "open('who.txt', 'w').write('A')")
     _t.execute_code(str(b), "python", "open('who.txt', 'w').write('B')")
     assert (a / "who.txt").read_text() == "A"
