@@ -469,6 +469,12 @@ install_systemd_config() {
   install -D -o root -g root -m 644 \
     "$REPO_APP/infra/systemd/fixhub-api.service.d-10-netd.conf" \
     "/etc/systemd/system/$UNIT_WORKER.service.d/10-netd.conf"
+  # One canonical worker unit with the real virtualenv and backend directory:
+  # the tracked file is the only ExecStart (the worker, never a scheduler
+  # chain), so an older host definition is replaced instead of kept.
+  python3 "$REPO_APP/infra/systemd/install_worker_unit.py" \
+    --repo "$REPO_APP" --python "$VENV_APP_PY" --no-restart \
+    || die "install_worker_unit.py failed"
   # Installs the security env file + drop-in, checks EnvironmentFile order,
   # and runs daemon-reload (--no-restart: deploy.sh restarts explicitly).
   python3 "$REPO_APP/infra/systemd/install_api_security.py" --no-restart \

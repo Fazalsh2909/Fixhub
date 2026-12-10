@@ -470,26 +470,60 @@ def test_dispatch_path_keeps_sandbox_and_publish_gates(db, monkeypatch):
 # --- worker readiness: consumption, not existence ----------------------------
 
 
-def test_worker_state_is_not_ready_before_it_polls():
+class _FakeRQWorker:
+    """RQ's own published state, as the heartbeat thread reads it."""
+
+    def __init__(self, state: str = "started", job_id: str | None = None):
+        self._state = state
+        self._job_id = job_id
+        self.successful_job_count = 0
+
+    def get_state(self):
+        return self._state
+
+    def get_current_job_id(self):
+        return self._job_id
+
+
+def test_readiness_reads_rq_state_and_never_reports_before_the_loop():
     from app.tasks import worker as _worker
 
-    state = _worker.WorkerState("fixhub")
+    readiness = _worker.WorkerReadiness("fixhub")
 
-    assert state.snapshot()["state"] == "starting"
+    # No worker attached yet: this process has not entered the loop.
+    assert readiness.snapshot()["state"] == "starting"
 
-    state.poll()
-    snapshot = state.snapshot()
+    # RQ reports `started` during bootstrap; that is not readiness.
+    rq_worker = _FakeRQWorker("started")
+    readiness.attach(rq_worker)
+    assert readiness.snapshot()["state"] == "starting"
+
+    # RQ sets `idle` at the start of dequeue_job_and_maintain_ttl.
+    rq_worker._state = "idle"
+    snapshot = readiness.snapshot()
     assert snapshot["state"] == "idle"
-    assert snapshot["last_poll_s"] == 0
+    assert snapshot["queue"] == "fixhub"
 
-    state.busy("fixhub-task-82")
-    snapshot = state.snapshot()
+    # RQ sets `busy` and records the job while it executes.
+    rq_worker._state = "busy"
+    rq_worker._job_id = "fixhub-task-82"
+    rq_worker.successful_job_count = 1
+    snapshot = readiness.snapshot()
     assert snapshot["state"] == "busy"
     assert snapshot["current_job"] == "fixhub-task-82"
+    assert snapshot["jobs_done"] == 1
 
-    state.done()
-    assert state.snapshot()["state"] == "idle"
-    assert state.snapshot()["jobs_done"] == 1
+    assert _worker._map_state("WorkerStatus.IDLE") == "idle"
+    assert _worker._map_state("WorkerStatus.BUSY") == "busy"
+    assert _worker._map_state("suspended") == "starting"
+
+
+def test_worker_runs_rq_loop_without_overriding_its_methods():
+    """The consumption loop is RQ's own; nothing wraps dequeue or execute."""
+    from app.tasks import worker as _worker
+
+    assert not hasattr(_worker, "_observed")
+    assert not hasattr(_worker, "WorkerState")
 
 
 def test_readiness_requires_the_right_queue_and_a_real_poll(monkeypatch):

@@ -1,20 +1,26 @@
 [Unit]
-Description=FixHub RQ worker (claims queued tasks and runs the agent pipeline)
-Documentation=file:///opt/fixhub/docs/architecture/queue-and-worker-architecture.md
-After=network.target redis-server.service
-# fixhub-netd is the Firecracker network boundary this worker provisions VMs
-# through; the drop-in created by provision-host.sh adds Requires=fixhub-netd.
-Wants=fixhub-netd.service
+Description=FixHub RQ worker (consumes the fixhub queue and runs the agent pipeline)
+Documentation=file:///home/ubuntu/Fixhub/docs/architecture/queue-and-worker-architecture.md
+After=network-online.target redis-server.service
+Wants=network-online.target
+# fixhub-netd is the Firecracker network/jail boundary this worker provisions
+# VMs through; the tracked drop-in 10-netd.conf adds Requires=fixhub-netd.service
+# and FC_NETD_SOCKET=/run/fixhub-netd.sock.
 
 [Service]
 Type=simple
-# systemd must supervise the real worker process. `python -m app.tasks.worker`
-# runs RQ's own scheduler in-process (work(with_scheduler=True)), so a separate
-# `rq scheduler` command is redundant. Do NOT chain commands here: with
-# `rq scheduler; python -m app.tasks.worker` the second process never starts.
-WorkingDirectory=/opt/fixhub/backend
+User=fixhub
+Group=fixhub
+# The canonical checkout (the only Git tree). /opt/fixhub is the
+# netd/egress service tree and is NOT used to run the worker.
+WorkingDirectory=/home/ubuntu/Fixhub/backend
+# The same production environment the API reads.
+EnvironmentFile=/home/ubuntu/Fixhub/backend/.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/fixhub/backend/.venv/bin/python -m app.tasks.worker
+# Exactly ONE ExecStart, running RQ's own consumption loop. Do not chain
+# commands here: a `rq scheduler` (or any command) before the worker would
+# block it, and a second worker entrypoint would consume the same queue twice.
+ExecStart=/home/ubuntu/.venvs/fixhub312/bin/python -m app.tasks.worker
 # The worker exits 1 when RQ's loop stops without a shutdown request (an
 # unhandled exception breaks the loop and returns normally). Restart=always
 # turns that into a restart instead of a dead queue behind an "active" unit.

@@ -1,17 +1,49 @@
 # systemd services
 
-Four units run FixHub on a Linux host. Two are tracked in this repository; two are host-managed base units that this repository only extends through tracked drop-ins.
+Four units run FixHub on a Linux host. Three are tracked in this repository; `fixhub-api.service` is a host-managed base unit that this repository only extends through tracked drop-ins.
 
 ## Units
 
 | Unit | Tracked? | User | Role |
 | --- | --- | --- | --- |
 | `fixhub-api.service` | no (host-managed) | `fixhub` | `uvicorn app.main:app` |
-| `fixhub-worker.service` | no (host-managed) | `fixhub` | `python -m app.tasks.worker` |
+| `fixhub-worker.service` | yes (installed by `install_worker_unit.py`) | `fixhub` | `python -m app.tasks.worker` |
 | `fixhub-netd.service` | yes | `root` | Privileged network/jail daemon |
 | `fixhub-egress.service` | yes | `root` | SNI proxy + DNS stub |
 
 Tracked drop-ins: `infra/systemd/fixhub-api.service.d-10-netd.conf`, `…-10-security.conf`, and `infra/systemd/install_api_security.py`.
+
+## `fixhub-worker.service`
+
+A service file in the repository does not install itself. `infra/systemd/install_worker_unit.py` renders the tracked unit for the real host and writes `/etc/systemd/system/fixhub-worker.service`:
+
+```ini
+[Service]
+User=fixhub
+WorkingDirectory=/home/ubuntu/Fixhub/backend
+EnvironmentFile=/home/ubuntu/Fixhub/backend/.env
+ExecStart=/home/ubuntu/.venvs/fixhub312/bin/python -m app.tasks.worker
+Restart=always
+```
+
+| Fact | Value |
+| --- | --- |
+| Repository | `/home/ubuntu/Fixhub` |
+| Backend | `/home/ubuntu/Fixhub/backend` |
+| Python | `/home/ubuntu/.venvs/fixhub312/bin/python` |
+| Environment | `/home/ubuntu/Fixhub/backend/.env` (the same file the API reads) |
+| Unit | `/etc/systemd/system/fixhub-worker.service` |
+
+The installer refuses to install a broken definition: it fails when there is not exactly one `ExecStart`, when the entrypoint is not `python -m app.tasks.worker`, when `Restart=always` is missing, or when the interpreter, backend directory or `.env` is absent. After a restart it reads `/proc/<MainPID>/cmdline` and fails unless the live process is the worker.
+
+`deploy.sh` runs the installer with `--no-restart` whenever `infra/systemd/**` changes, then restarts the worker itself (drain first).
+
+```bash
+sudo python3 infra/systemd/install_worker_unit.py            # install + restart + verify
+sudo python3 infra/systemd/install_worker_unit.py --no-restart
+```
+
+`/opt/fixhub` is the netd/egress service tree and is never used to run the worker.
 
 ## `fixhub-netd.service`
 

@@ -59,8 +59,10 @@ if settings.ENV.strip().lower() != "prod":
     Base.metadata.create_all(bind=engine); ensure_columns()
 fc.destroy_orphans()          # Firecracker hosts only, non-fatal
 _boot_recovery()              # synchronous: orphaned QUEUED rows are enqueued
-worker = Observed(SimpleWorker if settings.ENV == "dev" else Worker)([q])
-worker.work(with_scheduler=True)
+with Connection(conn):
+    q = Queue(settings.QUEUE_NAME)
+    worker = SimpleWorker([q]) if settings.ENV == "dev" else Worker([q])
+    worker.work()             # RQ's own dequeue/execute loop, unmodified
 ```
 
 Choices worth knowing:
@@ -71,7 +73,9 @@ Choices worth knowing:
 - **Recovery runs before the loop, not in a thread.** RQ forks a child per job; a thread that holds the logging or DB lock at that moment can deadlock the child. One synchronous pass at boot removes that hazard and enqueues orphaned work before the worker blocks on an empty queue.
 - **A non-requested stop exits 1.** RQ's loop logs an unhandled exception, breaks and returns normally. Exiting 0 there leaves the queue dead behind an active unit, so the process exits 1 and the supervisor restarts it (`Restart=always`).
 - **Orphan reaping lives here, not in the API.** Only the host that owns a jail directory can decide a microVM is dead. `destroy_orphans()` reconciles a durable owner file (host, worker, pid, heartbeat) with the DB lease and destroys only provably dead owners. A failure is logged and non-fatal, because a broken reaper must not stop the queue.
-- **The unit runs only `python -m app.tasks.worker`.** The RQ scheduler runs in-process (`with_scheduler=True`). See `infra/systemd/fixhub-worker.service`.
+- **No RQ method is overridden.** The worker class is `rq.Worker` (or `rq.SimpleWorker` in dev). `dequeue_job_and_maintain_ttl`, `execute_job` and `perform_job` are RQ's own, so consumption behaves exactly as the library defines it on the pinned version (`rq==1.16.2`). A previous revision wrapped those methods; it was removed because the wrapper is the only thing that can change how RQ consumes.
+- **Readiness reads RQ, it does not instrument it.** The heartbeat thread publishes `worker.get_state()` (`idle`/`busy`) and `worker.get_current_job_id()`. RQ sets `idle` at the start of a real dequeue, so a process that registered but never polled is not reported ready. The thread never calls into the loop.
+- **The unit runs only `python -m app.tasks.worker`, once.** The tracked unit is `infra/systemd/fixhub-worker.service`; `infra/systemd/install_worker_unit.py` renders it for the real host (`/home/ubuntu/Fixhub/backend`, `/home/ubuntu/.venvs/fixhub312/bin/python`, `backend/.env`), installs it and verifies the running command line. A scheduler command must not be chained into `ExecStart`: it would never be followed by the worker.
 
 ## Claim, lease and fencing
 

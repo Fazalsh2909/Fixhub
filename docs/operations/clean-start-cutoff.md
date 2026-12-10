@@ -31,10 +31,28 @@ One row in the `dispatch_cutoff` table (Alembic `0015_dispatch_cutoff`):
 It lives in the database, so it survives API restarts, worker restarts and a
 Redis restart. With no row the cutoff is unset and dispatch behaves as before.
 
+## How it is activated (exactly once)
+
+Migration `0015_dispatch_cutoff` both creates the table and inserts **one**
+row: `cutoff_at` is the moment the upgrade ran, `reason` is
+`clean start (migration 0015)` and `set_by` is `alembic`. So
+`alembic upgrade head` is the activation step, and the row records it.
+
+The insert is guarded (`WHERE NOT EXISTS (SELECT 1 FROM dispatch_cutoff)`), so
+it cannot create a second row and never overwrites an operator value. A
+development database built by `create_all` has no row, which means "no cutoff":
+the code asks for the policy explicitly instead of inferring it from the
+table's existence.
+
+The cutoff is the deploy time, so any task created after the deploy is
+comfortably after it. A task created in the seconds before the migration is
+treated as historical and can still be started with Run.
+
 ## Set it
 
 ```bash
-cd backend
+cd /home/ubuntu/Fixhub/backend
+.  /home/ubuntu/.venvs/fixhub312/bin/activate
 python -m app.tasks.cutoff --show
 python -m app.tasks.cutoff --set --reason "clean start" --by "$USER"
 python -m app.tasks.cutoff --set --at 2026-12-09T12:00:00+00:00 --reason "backfill"
@@ -51,6 +69,7 @@ value is active everywhere within that window; no restart is needed.
 | `reconciler.requeue_orphaned` | Filters the rows in SQL and reports `excluded_by_cutoff` |
 | `worker` boot recovery | Same reconciler call, so the cutoff applies |
 | `claim_task` | Refuses an excluded row, even if a job for it was dequeued |
+| `run_task_job` / `run_task_inline` | Returns `{skipped: "before_cutoff"}` for a dequeued old job |
 | `service.run_task_inline` | Returns `{skipped: "before_cutoff"}`, records `QUEUE_SKIPPED_CUTOFF` once, leaves the row untouched |
 
 An old RQ job that is still in Redis is not deleted. When a worker dequeues it,

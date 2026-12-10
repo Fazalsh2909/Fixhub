@@ -1,34 +1,43 @@
 """RQ worker entrypoint: python -m app.tasks.worker.
 
-Listens on QUEUE_NAME and runs run_task_job. One worker handles one job at a
-time; scale with `docker compose up --scale worker=N` (the DB claim guard keeps
-multi-worker execution safe).
+This is the proven RQ consumption path (baseline `82e06c4`), with the queue
+identity and readiness facts added around it:
 
-Readiness is measured, not assumed:
-- this process publishes a heartbeat with the queue it consumes, its state
-  (`starting` | `idle` | `busy`), the job it is executing and its last dequeue
-  poll. `queue.worker_readiness()` reads those facts, so "a worker is ready"
-  means "a process is fetching jobs from this queue", never "a process with a
-  matching name exists";
-- the heartbeat starts as `starting` and only becomes `idle` on a real
-  dequeue, so a worker that crashes during bootstrap is not reported ready;
-- `--check` prints the queue identity and backlog without consuming anything.
+    conn = Redis.from_url(settings.REDIS_URL); conn.ping()
+    with Connection(conn):
+        q = Queue(settings.QUEUE_NAME)
+        worker = SimpleWorker([q]) if dev else Worker([q])
+        worker.work()
 
-Dispatch:
-- `with_scheduler=True` lets RQ move abandoned started jobs to the failed
-  registry, so a dead worker's job never blocks the deterministic job id;
-- one recovery pass at boot re-enqueues orphaned QUEUED rows immediately. It
-  runs synchronously BEFORE listening: recovery must not depend on a thread
-  that could be holding a lock when RQ forks a job child;
-- a clean exit code is reserved for a real shutdown request. RQ's loop breaks
-  and returns normally after an unhandled exception; returning 0 there leaves
-  systemd with a dead queue and an "active" unit, so the process exits 1 and
-  supervision restarts it.
+Nothing overrides RQ's dequeue or execution methods. The worker class is the
+stock `rq.Worker` (or `rq.SimpleWorker` in development), so RQ 1.16.2 runs its
+own `dequeue_job_and_maintain_ttl` -> `execute_job` -> `perform_job` loop and
+the job calls `run_task_job` -> `service.run_task_inline`.
+
+Around that loop, three things are deliberately non-invasive:
+
+- `verify_queue()` logs one identity line (queue name, Redis key, Redis
+  target, backlog) so a deployment can be checked from the journal alone;
+- a readiness heartbeat thread publishes what RQ itself reports
+  (`worker.get_state()` and `worker.get_current_job_id()`). It reads the
+  worker, never calls into it, so it cannot delay or replace a dequeue. RQ
+  sets state `idle` at the start of a real dequeue and `busy` while a job
+  runs, so "ready" still means "this process is fetching jobs";
+- one recovery pass runs BEFORE `worker.work()`, synchronously: orphaned
+  QUEUED rows are re-enqueued without waiting for the API reconciler tick.
+  No thread is created for recovery, and nothing runs during RQ's fork.
+
+A clean exit is reserved for a real shutdown request. RQ's loop breaks and
+returns normally after an unhandled exception, so returning 0 there leaves
+systemd with a dead queue behind an "active" unit; the process exits 1 and
+supervision restarts it.
 
 Shutdown: RQ stops after the current job on SIGTERM; hung jobs die at
-JOB_TIMEOUT_S via on_failure -> FAILED. A SIGKILLed worker's RUNNING task holds
-a lease (TASK_LEASE_S); the recovery sweep re-queues it on expiry, and the next
-claim reuses the same task branch (never a second branch/PR).
+JOB_TIMEOUT_S via on_failure -> FAILED. A SIGKILLed worker's RUNNING task
+holds a lease (TASK_LEASE_S); the recovery sweep re-queues it on expiry, and
+the next claim reuses the same task branch (never a second branch/PR).
+
+`--check` prints the queue identity and backlog without consuming anything.
 """
 
 from __future__ import annotations
@@ -39,94 +48,71 @@ logging.basicConfig(level="INFO")
 log = logging.getLogger("fixhub.worker")
 
 
-class WorkerState:
-    """What this process is doing, published in its readiness heartbeat."""
-
-    def __init__(self, queue_name: str):
-        import threading
-
-        self.queue_name = queue_name
-        self._lock = threading.Lock()
-        self.started_at = _now()
-        self.state = "starting"
-        self.last_poll_at: float | None = None
-        self.current_job = ""
-        self.busy_since: float | None = None
-        self.jobs_done = 0
-
-    def poll(self) -> None:
-        """About to ask RQ for the next job: this process is consuming."""
-        with self._lock:
-            self.state = "idle"
-            self.current_job = ""
-            self.busy_since = None
-            self.last_poll_at = _now()
-
-    def busy(self, job_id: str) -> None:
-        with self._lock:
-            self.state = "busy"
-            self.current_job = str(job_id or "")
-            self.busy_since = _now()
-            self.last_poll_at = _now()
-
-    def done(self) -> None:
-        with self._lock:
-            self.jobs_done += 1
-        self.poll()
-
-    def snapshot(self) -> dict:
-        with self._lock:
-            now = _now()
-            return {
-                "queue": self.queue_name,
-                "state": self.state,
-                "current_job": self.current_job,
-                "busy_s": int(now - self.busy_since) if self.busy_since else 0,
-                "last_poll_s": (
-                    int(now - self.last_poll_at) if self.last_poll_at else None
-                ),
-                "jobs_done": self.jobs_done,
-                "uptime_s": int(now - self.started_at),
-            }
-
-
 def _now() -> float:
     import time
 
     return time.time()
 
 
-def _observed(base):
-    """Wrap an RQ worker class so its real activity is observable.
+class WorkerReadiness:
+    """What this process is doing, read from RQ's own worker state.
 
-    RQ's own registration only proves bootstrap ran. These two hooks prove the
-    dequeue loop is running and which job it is executing.
+    RQ publishes `state` (`idle` while it waits for a job, `busy` while it
+    runs one) and `current_job`. Reading them keeps the heartbeat honest
+    without intercepting RQ's loop: the reported state is the state RQ set.
+    Before the loop starts, RQ reports `started`, which is not readiness.
     """
 
-    class _ObservedWorker(base):  # type: ignore[misc, valid-type]
-        def dequeue_job_and_maintain_ttl(self, *args, **kwargs):
-            state = getattr(self, "_fixhub_state", None)
-            if state is not None:
-                state.poll()
-            return super().dequeue_job_and_maintain_ttl(*args, **kwargs)
+    def __init__(self, queue_name: str):
+        self.queue_name = queue_name
+        self.worker = None
+        self.started_at = _now()
 
-        def execute_job(self, *args, **kwargs):
-            state = getattr(self, "_fixhub_state", None)
-            job = args[0] if args else kwargs.get("job")
-            if state is not None:
-                state.busy(str(getattr(job, "id", "") or ""))
+    def attach(self, worker) -> None:
+        self.worker = worker
+
+    def snapshot(self) -> dict:
+        state = "starting"
+        job_id = ""
+        jobs_done = 0
+        if self.worker is not None:
             try:
-                return super().execute_job(*args, **kwargs)
-            finally:
-                if state is not None:
-                    state.done()
+                state = _map_state(self.worker.get_state())
+            except Exception:
+                state = "starting"
+            try:
+                job_id = str(self.worker.get_current_job_id() or "")
+            except Exception:
+                job_id = ""
+            try:
+                jobs_done = int(getattr(self.worker, "successful_job_count", 0) or 0)
+            except (TypeError, ValueError):
+                jobs_done = 0
+        return {
+            "queue": self.queue_name,
+            "state": state,
+            "current_job": job_id,
+            "last_poll_s": None,
+            "jobs_done": jobs_done,
+            "uptime_s": int(_now() - self.started_at),
+        }
 
-    _ObservedWorker.__name__ = f"Observed{base.__name__}"
-    _ObservedWorker.__qualname__ = _ObservedWorker.__name__
-    return _ObservedWorker
+
+def _map_state(rq_state) -> str:
+    """RQ's state -> the readiness vocabulary. Unknown is never `ready`.
+
+    `WorkerStatus` is a str enum, so `str(...)` is either `idle`/`busy`/... or
+    `WorkerStatus.IDLE` depending on the client version; both are handled.
+    """
+    text = str(rq_state or "").split(".")[-1].strip().lower()
+    if text == "busy":
+        return "busy"
+    if text == "idle":
+        return "idle"
+    return "starting"
 
 
-def build_queue(conn):
+def build_queue(conn=None):
     """The one queue this worker consumes.
 
     Built from the same `settings.QUEUE_NAME` the API enqueues with, so the
@@ -136,10 +122,12 @@ def build_queue(conn):
 
     from app.config import settings
 
+    if conn is None:
+        return Queue(settings.QUEUE_NAME)
     return Queue(settings.QUEUE_NAME, connection=conn)
 
 
-def _start_heartbeat(identity: str, state: WorkerState):
+def _start_heartbeat(identity: str, readiness: WorkerReadiness):
     """Publish readiness every few seconds until the returned event is set."""
     import threading
 
@@ -155,9 +143,9 @@ def _start_heartbeat(identity: str, state: WorkerState):
 
     def _beat() -> None:
         while not stop.wait(interval):
-            _queue.record_worker_heartbeat(identity, **state.snapshot())
+            _queue.record_worker_heartbeat(identity, **readiness.snapshot())
 
-    _queue.record_worker_heartbeat(identity, **state.snapshot())
+    _queue.record_worker_heartbeat(identity, **readiness.snapshot())
     threading.Thread(target=_beat, daemon=True, name="worker-heartbeat").start()
     return stop
 
@@ -253,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     import sys
 
     from redis import Redis
+    from rq import Connection, Queue, SimpleWorker, Worker
 
     from app.config import settings
     from app.tasks import queue as _queue
@@ -307,29 +296,25 @@ def main(argv: list[str] | None = None) -> int:
     _boot_recovery()
 
     identity = _queue.worker_identity()
-    state = WorkerState(q.name)
-    heartbeat = _start_heartbeat(identity, state)
-    from rq import SimpleWorker, Worker
-
-    worker_cls = _observed(SimpleWorker if settings.ENV == "dev" else Worker)
-    worker = worker_cls([q], connection=conn)
-    worker._fixhub_state = state
-    log.info(
-        "fixhub worker %s listening on queue=%s key=%s redis=%s",
-        identity,
-        q.name,
-        q.key,
-        _queue.redis_target(),
-    )
-    try:
-        # Scheduler: requeues expired started jobs instead of leaving a dead
-        # worker's job id in the started registry forever. Only one worker in a
-        # fleet wins the scheduler lock. A separate `rq scheduler` unit is NOT
-        # needed and must not replace this worker's own loop.
-        worker.work(with_scheduler=True)
-    finally:
-        heartbeat.set()
-        _queue.clear_worker_heartbeat(identity)
+    with Connection(conn):
+        queue = Queue(settings.QUEUE_NAME)
+        worker: Worker = SimpleWorker([queue]) if settings.ENV == "dev" else Worker([queue])
+        readiness = WorkerReadiness(queue.name)
+        readiness.attach(worker)
+        heartbeat = _start_heartbeat(identity, readiness)
+        log.info(
+            "fixhub worker %s listening on queue=%s key=%s redis=%s class=%s",
+            identity,
+            queue.name,
+            queue.key,
+            _queue.redis_target(),
+            type(worker).__name__,
+        )
+        try:
+            worker.work()
+        finally:
+            heartbeat.set()
+            _queue.clear_worker_heartbeat(identity)
     if getattr(worker, "_stop_requested", False):
         log.info("fixhub worker %s stopped on request", identity)
         return 0
