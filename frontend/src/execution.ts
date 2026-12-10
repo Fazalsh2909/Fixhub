@@ -481,6 +481,8 @@ export function kindGroupMatches(item: Activity, kind: string): boolean {
       return item.kind === "read" || item.kind === "search" || item.kind === "inspect" || item.kind === "edit";
     case "commands":
       return item.kind === "command";
+    case "model":
+      return item.kind === "model";
     case "tests":
       return (
         isTestCommand(item.details.command || "") ||
@@ -501,6 +503,7 @@ function matchesQuery(item: Activity, raw: string): boolean {
     item.title,
     item.detail,
     d.tool || "",
+    d.error || "",
     d.path || "",
     d.command || "",
     d.cwd || "",

@@ -862,7 +862,17 @@ svg.lucide { flex: none; }
 .activity-outputs { display: flex; flex-direction: column; gap: 4px; }
 .activity-output-err { border-left: 2px solid var(--danger, #e5534b); }
 .activity-output { background: var(--surface-sunken); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 6px 7px; }
-.activity-link { font-size: var(--text-xs); }
+.activity-item[data-kind="model"] .activity-icon { color: var(--info); }
+.activity-item[data-kind="model"] .activity-title { color: var(--muted-foreground); font-style: italic; }
+.activity-item[data-tone="running"] .activity-state { color: var(--info); }
+.tool-chip { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 10.5px; color: var(--foreground); background: var(--surface-sunken); border: 1px solid var(--border); border-radius: 3px; padding: 0 5px; flex: none; }
+.tool-state { font-size: 10.5px; color: var(--tertiary); flex: none; font-variant-numeric: tabular-nums; }
+.activity-duration { font-size: 10.5px; color: var(--tertiary); font-variant-numeric: tabular-nums; flex: none; }
+.activity-input-label, .activity-output-label { color: var(--tertiary); font-size: var(--text-2xs); font-family: ui-monospace, "JetBrains Mono", monospace; }
+.activity-output { max-height: 280px; overflow: auto; }
+.handoff-marker { display: flex; align-items: center; gap: 8px; padding: 5px 10px; color: var(--info); font-size: 10.5px; border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); background: rgba(56, 139, 253, .05); }
+.handoff-marker::before, .handoff-marker::after { content: ""; height: 1px; background: var(--border); flex: 1; }
+.activity-model-note { color: var(--tertiary); font-size: 10.5px; font-style: italic; }
 
 /* Review / notes dock under the activity feed */
 .agent-dock { flex: none; margin-top: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-2); display: flex; flex-direction: column; gap: 7px; }
@@ -1142,6 +1152,10 @@ svg.lucide { flex: none; }
 .agent-note.mono { font-family: ui-monospace, "JetBrains Mono", monospace; }
 
 .exec-timeline { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--surface-sunken); }
+/* The trace scrolls on its own: siblings (head, filters, meta) stay fixed.
+   flex:1 + min-height:0 caps it at the space the flex column gives it. */
+.timeline-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px 0 8px; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; scroll-behavior: smooth; }
+.timeline-scroll .activity-item { content-visibility: auto; contain-intrinsic-size: auto 34px; }
 .timeline-head { padding: 10px 12px 0; flex-wrap: wrap; }
 .timeline-controls { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
 .timeline-field { display: inline-flex; align-items: center; gap: 5px; color: var(--muted-foreground); }

@@ -301,7 +301,7 @@ describe("Execution workspace", () => {
   it("expands technical details for a trace row", async () => {
     const props = harness({ view: multiView, events: MULTI_EVENTS });
     renderWorkspace(props);
-    const button = (await timeline().findAllByRole("button", { name: /technical details/i }))[1];
+    const button = (await timeline().findAllByRole("button", { name: /input & output/i }))[1];
     fireEvent.click(button);
     expect(timeline().getByText("AGENT_TOOL_CALL")).not.toBeNull();
   });

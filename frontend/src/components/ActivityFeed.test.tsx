@@ -124,15 +124,16 @@ describe("Agent activity feed", () => {
     expect(title.closest(".activity-item")?.getAttribute("data-tone")).toBe("failed");
 
     expect(screen.queryByText("Exit code")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /technical details/i }));
+    fireEvent.click(screen.getByRole("button", { name: /input & output/i }));
 
     expect(screen.getByText("Exit code")).not.toBeNull();
     expect(screen.getByText("Working dir")).not.toBeNull();
     expect(screen.getByText("backend")).not.toBeNull();
-    expect(screen.getByText("4.2 s")).not.toBeNull();
+    // Row duration chip plus the expanded Duration row.
+    expect(screen.getAllByText("4.2 s").length).toBeGreaterThanOrEqual(1);
     expect(document.querySelector(".activity-output")?.textContent).toContain("[REDACTED]");
     expect(
-      screen.getByRole("button", { name: /technical details/i }).getAttribute("aria-expanded"),
+      screen.getByRole("button", { name: /input & output/i }).getAttribute("aria-expanded"),
     ).toBe("true");
   });
 
@@ -175,9 +176,9 @@ describe("Agent activity feed", () => {
     expect(await feed().findByText("Wrote src/fix.py")).not.toBeNull();
     expect(feed().getAllByText("Wrote src/fix.py")).toHaveLength(1);
     expect(feed().getAllByText("Ran `pytest` — exit 0")).toHaveLength(1);
-    expect(feed().getAllByRole("button", { name: /technical details/i })).toHaveLength(2);
+    expect(feed().getAllByRole("button", { name: /input & output/i })).toHaveLength(2);
 
-    fireEvent.click(feed().getAllByRole("button", { name: /technical details/i })[1]);
+    fireEvent.click(feed().getAllByRole("button", { name: /input & output/i })[1]);
     expect(screen.getByText("TOOL_CALL · COMMAND_RUN")).not.toBeNull();
   });
 
@@ -264,7 +265,7 @@ describe("Agent activity feed", () => {
     expect(note.textContent).toContain("I am investigating.");
     expect(note.textContent).not.toContain("Ran `pytest");
 
-    fireEvent.click(screen.getByRole("button", { name: /technical details/i }));
+    fireEvent.click(screen.getByRole("button", { name: /input & output/i }));
     expect(screen.getByText(/stdout \(redacted, truncated\)/)).not.toBeNull();
     expect(screen.getByText(/stderr \(redacted, truncated\)/)).not.toBeNull();
     expect(screen.getByText("11 passed, 1 failed")).not.toBeNull();

@@ -14,6 +14,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from app.agent import observability as _obs
 from app.agent import prompt as _prompt
 from app.agent import tools as _tools
 from app.config import settings
@@ -171,7 +172,19 @@ def run_agent(
     iterations = 0
 
     def _emit(ev: dict) -> None:
+        # Lifecycle markers (model/tool started) are transient progress
+        # signals, not tool outcomes: they carry their own summaries and
+        # must not pollute the event history the window compactor reads.
+        if ev.get("phase") in ("started", "model_started"):
+            if on_tool is not None:
+                try:
+                    on_tool(ev)
+                except Exception:
+                    pass
+            return
         ev["summary"] = summarize_event(ev)
+        if ev.get("phase") == "model_completed":
+            ev["summary"] = "Model responded"
         events.append(ev)
         if on_tool is not None:
             try:
@@ -287,7 +300,47 @@ def run_agent(
                 events,
             )
         outbound = _window(messages, events, diagnosis)
-        assistant = _llm.chat_completion(outbound, tools=tool_schemas)
+        _model_started = time.monotonic()
+        try:
+            _model_label = _llm._active()[2]  # provider/model id, no key
+        except Exception:
+            _model_label = ""
+        _emit(
+            {
+                "tool": "model",
+                "phase": "model_started",
+                "args": {"model": _model_label} if _model_label else {},
+                "ok": True,
+                "step": tool_calls,
+            }
+        )
+        try:
+            assistant = _llm.chat_completion(outbound, tools=tool_schemas)
+        except Exception as exc:
+            _emit(
+                {
+                    "tool": "model",
+                    "phase": "model_completed",
+                    "args": {},
+                    "ok": False,
+                    "error": _obs.redact_text(f"{type(exc).__name__}: {exc}")[:300],
+                    "duration_ms": int((time.monotonic() - _model_started) * 1000),
+                    "step": tool_calls,
+                }
+            )
+            raise
+        _emit(
+            {
+                "tool": "model",
+                "phase": "model_completed",
+                "args": {"model": _model_label} if _model_label else {},
+                "ok": True,
+                "duration_ms": int((time.monotonic() - _model_started) * 1000),
+                "tool_call_count": len(assistant.tool_calls or []),
+                "has_content": bool(assistant.content),
+                "step": tool_calls,
+            }
+        )
         if not assistant.tool_calls:
             # Content-only reply ends the loop for every trigger. The loop
             # never coerces an edit and the summary makes no claim about the
@@ -381,6 +434,19 @@ def run_agent(
             # reasoning; emitted on the first call event of the batch.
             batch_note = _batch_note(assistant.content)
             _tool_started = time.monotonic()
+            # Tool-start marker: the feed shows this call as running before
+            # its result exists. Args are the same sanitised operational
+            # metadata the completion event carries (never file bodies).
+            _emit(
+                {
+                    "tool": tc.name,
+                    "phase": "started",
+                    "invocation_id": tc.id or "",
+                    "args": _summarise_args(args),
+                    "ok": True,
+                    "step": tool_calls,
+                }
+            )
             blocked = governor.before(tc.name, args)
             if blocked is not None:
                 result = blocked
@@ -412,8 +478,6 @@ def run_agent(
                         # Split previews keep stderr visible on its own. A
                         # file-dump command (cat/head/...) still gets nothing:
                         # that output IS file content and must not persist.
-                        from app.agent import observability as _obs
-
                         if not _command_reads_files(str(args.get("command", ""))):
                             _out, _err, _trunc = _obs.stdout_stderr_preview(result)
                             if _out:
@@ -427,8 +491,6 @@ def run_agent(
                     # (search hits, listings, git output, write results).
                     # read_file/git_diff are reduced inside output_preview
                     # so file bodies and full diffs never enter an event.
-                    from app.agent import observability as _obs
-
                     _preview, _trunc = _obs.output_preview(result, name=tc.name)
                     if _preview:
                         meta["output_preview"] = _preview
@@ -458,6 +520,8 @@ def run_agent(
                 state.last_failure = result[:500]
             ev = {
                 "tool": tc.name,
+                "phase": "completed",
+                "invocation_id": tc.id or "",
                 "args": _summarise_args(args),
                 "ok": ok,
                 "step": tool_calls,

@@ -258,6 +258,68 @@ describe("duplicate event handling", () => {
   });
 });
 
+describe("lifecycle phases", () => {
+  it("shows a started tool as running, then merges its completion", () => {
+    const started = ev(
+      "TOOL_CALL",
+      { tool: "read_file", phase: "started", invocation_id: "c1", args: { path: "a.py" }, ok: true, step: 3 },
+      1,
+    );
+    const running = buildActivityFeed([started]);
+    expect(running).toHaveLength(1);
+    expect(running[0].tone).toBe("running");
+    expect(running[0].details.invocationId).toBe("c1");
+
+    const feed = buildActivityFeed([
+      started,
+      ev(
+        "TOOL_CALL",
+        {
+          tool: "read_file",
+          phase: "completed",
+          invocation_id: "c1",
+          args: { path: "a.py" },
+          ok: true,
+          step: 3,
+          duration_ms: 89,
+          summary: "Read a.py",
+          note: "Reading a.py.",
+        },
+        2,
+      ),
+    ]);
+    expect(feed).toHaveLength(1);
+    expect(feed[0].tone).toBe("ok");
+    expect(feed[0].title).toBe("Read a.py");
+    expect(feed[0].details.durationMs).toBe(89);
+    expect(feed[0].details.note).toBe("Reading a.py.");
+    expect(feed[0].lastId).toBe(2);
+  });
+
+  it("keeps a failed completion failed after its started marker", () => {
+    const feed = buildActivityFeed([
+      ev("TOOL_CALL", { tool: "run_command", phase: "started", args: { command: "pytest -q" }, ok: true, step: 4 }, 1),
+      ev("TOOL_CALL", { tool: "run_command", phase: "completed", args: { command: "pytest -q" }, ok: false, step: 4, exit_code: 1, summary: "Ran `pytest -q` — exit 1" }, 2),
+    ]);
+    expect(feed).toHaveLength(1);
+    expect(feed[0].tone).toBe("failed");
+  });
+
+  it("renders model lifecycle as quiet model rows", () => {
+    const feed = buildActivityFeed([
+      ev("TOOL_CALL", { tool: "model", phase: "model_started", args: { model: "m1" }, ok: true, step: 0 }, 1),
+      ev("TOOL_CALL", { tool: "model", phase: "model_completed", args: { model: "m1" }, ok: true, duration_ms: 1200, step: 0 }, 2),
+      ev("TOOL_CALL", { tool: "model", phase: "model_completed", args: {}, ok: false, error: "LLMError: gateway down", step: 1 }, 3),
+    ]);
+    expect(feed).toHaveLength(2);
+    expect(feed[0].kind).toBe("model");
+    expect(feed[0].tone).toBe("ok");
+    expect(feed[0].title).toBe("Model responded");
+    expect(feed[1].tone).toBe("failed");
+    expect(feed[1].details.error).toBe("LLMError: gateway down");
+  });
+});
+
 describe("current activity", () => {
   const read = () => buildActivityFeed([tool("read_file", { path: "backend/app/main.py" })]);
 

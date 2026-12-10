@@ -102,6 +102,7 @@ export default function ExecutionWorkspace({
         </div>
         <div className="exec-col-center">
           <ExecutionTimeline
+            taskId={task.id}
             activities={activities}
             model={model}
             live={streaming || updatedAt !== ""}

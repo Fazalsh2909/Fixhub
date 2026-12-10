@@ -46,6 +46,7 @@ const KIND_ICONS: Record<ActivityKind, LucideIcon> = {
   command: Terminal,
   git: GitBranch,
   note: MessageSquare,
+  model: CircleDot,
   "pull-request": GitPullRequest,
   ci: Clock,
   review: Eye,
@@ -86,6 +87,24 @@ export function ActivityRow({
   const clock = formatClock(activity.at);
   const details = activity.details;
   const argEntries = Object.entries(details.args);
+  const running = activity.tone === "running";
+  const stateLabel = running
+    ? "running"
+    : details.phase === "model_completed" && details.tool === "model"
+      ? activity.tone === "failed"
+        ? "failed"
+        : "completed"
+      : details.tool
+        ? activity.tone === "failed"
+          ? "failed"
+          : "completed"
+        : "";
+  const hasOutputs = !!(
+    details.output ||
+    details.stdoutPreview ||
+    details.stderrPreview ||
+    details.outputPreview
+  );
 
   return (
     <Reveal
@@ -110,9 +129,16 @@ export function ActivityRow({
               {agentLabel}
             </button>
           )}
+          {details.tool && details.tool !== "model" && (
+            <code className="tool-chip">{details.tool}</code>
+          )}
           <span className="activity-title">{activity.title}</span>
+          {stateLabel && <span className="tool-state">{stateLabel}</span>}
+          {details.durationMs !== undefined && (
+            <span className="activity-duration">{formatDuration(details.durationMs)}</span>
+          )}
           <span className="activity-state" aria-hidden="true">
-            <ToneIcon size={12} className={activity.tone === "running" ? "spin" : undefined} />
+            <ToneIcon size={12} className={running ? "spin" : undefined} />
           </span>
           {clock && (
             <time className="activity-time" dateTime={activity.at}>
@@ -127,6 +153,11 @@ export function ActivityRow({
             <span>{details.note}</span>
           </div>
         )}
+        {details.error && (
+          <div className="activity-detail" data-testid="activity-error">
+            {details.error}
+          </div>
+        )}
         {details.path && onOpenPath && (
           <button
             type="button"
@@ -136,15 +167,17 @@ export function ActivityRow({
             Open {details.path}
           </button>
         )}
-        <button
-          type="button"
-          className="activity-expand"
-          aria-expanded={open}
-          onClick={() => setOpen((value) => !value)}
-        >
-          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          Technical details
-        </button>
+        {(details.tool || hasOutputs || argEntries.length > 0) && (
+          <button
+            type="button"
+            className="activity-expand"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            {details.tool && details.tool !== "model" ? "Input & output" : "Details"}
+          </button>
+        )}
         {open && (
           <div className="activity-details">
             <dl>
@@ -159,6 +192,8 @@ export function ActivityRow({
                   <dt>Tool</dt>
                   <dd>
                     <code>{details.tool}</code>
+                    {details.phase ? ` · ${details.phase}` : ""}
+                    {details.invocationId ? ` · ${details.invocationId}` : ""}
                   </dd>
                 </div>
               )}
@@ -218,7 +253,7 @@ export function ActivityRow({
               )}
               {argEntries.length > 0 && (
                 <div>
-                  <dt>Arguments</dt>
+                  <dt>Input</dt>
                   <dd>
                     <pre>{JSON.stringify(details.args, null, 2)}</pre>
                   </dd>
@@ -230,12 +265,12 @@ export function ActivityRow({
                 Open on GitHub
               </a>
             )}
-            {(details.output || details.stdoutPreview || details.stderrPreview || details.outputPreview) && (
+            {hasOutputs && (
               <div className="activity-outputs">
                 {details.output && (
                   <>
                     <div className="activity-output-label">
-                      Command output (redacted{details.outputTruncated ? ", truncated" : ""})
+                      output (redacted{details.outputTruncated ? ", truncated" : ""})
                     </div>
                     <pre className="activity-output">{details.output}</pre>
                   </>
@@ -259,7 +294,7 @@ export function ActivityRow({
                 {details.outputPreview && (
                   <>
                     <div className="activity-output-label">
-                      Output preview (redacted{details.outputTruncated ? ", truncated" : ""})
+                      output (redacted{details.outputTruncated ? ", truncated" : ""})
                     </div>
                     <pre className="activity-output">{details.outputPreview}</pre>
                   </>

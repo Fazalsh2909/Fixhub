@@ -11,6 +11,7 @@ export type ActivityKind =
   | "command"
   | "git"
   | "note"
+  | "model"
   | "pull-request"
   | "ci"
   | "review"
@@ -23,6 +24,9 @@ export type ActivityKind =
 export interface ActivityDetails {
   eventTypes: string[];
   tool?: string;
+  phase?: string;
+  invocationId?: string;
+  error?: string;
   args: Record<string, string>;
   path?: string;
   command?: string;
@@ -213,7 +217,14 @@ function toolTitle(
   summary: string,
 ): string {
   if (tool === "stall") return "Agent stopped: no new evidence";
-  if (summary) return summary;
+  if (tool === "model") {
+    if (payload.phase === "model_started") return "Requesting model response";
+    if (payload.phase === "model_completed") {
+      return payload.ok === false ? "Model request failed" : "Model responded";
+    }
+    return summary || "Model";
+  }
+  if (summary && payload.phase !== "started") return summary;
   const path = str(args.path);
   const command = str(args.command);
   switch (tool) {
@@ -279,10 +290,17 @@ export function formatToolActivity(
       ? payload.duration_ms
       : undefined;
 
+  const phase = str(payload.phase) || undefined;
+  const invocationId = str(payload.invocation_id) || undefined;
+  const errorText = str(payload.error) || undefined;
+  const isRunning =
+    phase === "started" || phase === "model_started";
   const kind: ActivityKind =
-    (tool === "run_command" || tool === "ide_terminal") && isTestCommand(str(args.command))
-      ? "command"
-      : TOOL_KINDS[tool] || "lifecycle";
+    tool === "model"
+      ? "model"
+      : (tool === "run_command" || tool === "ide_terminal") && isTestCommand(str(args.command))
+        ? "command"
+        : TOOL_KINDS[tool] || "lifecycle";
   const command = str(args.command) || undefined;
   const isTest = command ? isTestCommand(command) : false;
   // Test verdicts ride in the detail line (never the title) and are stated
@@ -303,14 +321,20 @@ export function formatToolActivity(
     kind,
     title,
     detail: mergedDetail,
-    tone:
-      tool === "run_command" || tool === "ide_terminal"
-        ? commandTone(payload)
-        : toolTone(payload),
+    tone: isRunning
+      ? "running"
+      : tool === "model" && payload.ok === false
+        ? "failed"
+        : tool === "run_command" || tool === "ide_terminal"
+          ? commandTone(payload)
+          : toolTone(payload),
     at: event.at,
     details: {
       eventTypes: [type],
       tool,
+      phase,
+      invocationId,
+      error: errorText,
       args,
       path: str(args.path) || undefined,
       command,
@@ -666,6 +690,19 @@ function mergeEvent(target: Activity, type: string, payload: Record<string, unkn
   if (!target.details.note && str(payload.note).trim()) {
     target.details.note = str(payload.note).trim();
   }
+  if (!target.details.error && str(payload.error).trim()) {
+    target.details.error = str(payload.error).trim();
+  }
+  // A started marker is superseded by its completion: adopt the completed
+  // title/tone/details while keeping the started row's identity and place.
+  if (payload.phase === "completed" || payload.phase === "model_completed") {
+    target.details.phase = "completed";
+    target.title = str(payload.summary).trim() || target.title;
+    target.tone =
+      payload.ok === false ? "failed" : target.tone === "running" ? "ok" : target.tone;
+    if (typeof payload.duration_ms === "number")
+      target.details.durationMs = payload.duration_ms;
+  }
 }
 
 /** Deduplicated, chronologically ordered activity for a task. */
@@ -689,12 +726,29 @@ export function buildActivityFeed(events: TaskEvent[]): Activity[] {
     const base = event.type.startsWith("AGENT_") ? event.type.slice(6) : event.type;
     if (base === "TOOL_CALL") {
       if (!str(payload.tool)) continue;
+      const phase = str(payload.phase);
+      const key = mergeKey(payload);
+      const agentKey = `${agentRefOf(payload)?.runId ?? ""}`;
+      // A completion with a known started row merges into it (same run,
+      // same step/tool). The started row keeps its position and key.
+      if ((phase === "completed" || phase === "model_completed") && key) {
+        const existing = byMergeKey.get(`${agentKey}|${key}`);
+        if (existing && existing.details.phase !== "completed") {
+          mergeEvent(existing, event.type, payload);
+          const completed = formatToolActivity(event.type, payload, event);
+          existing.title = completed.title;
+          existing.detail = completed.detail;
+          existing.tone = completed.tone;
+          existing.details = { ...completed.details, eventTypes: existing.details.eventTypes };
+          existing.lastId = Math.max(existing.lastId, event.id);
+          continue;
+        }
+      }
       const item = formatToolActivity(event.type, payload, event);
       items.push(item);
-      const key = mergeKey(payload);
       // Two agents can make an identical call; scope the merge key to the run
       // so one agent's row never absorbs another agent's event.
-      if (key) byMergeKey.set(`${item.agent?.runId ?? ""}|${key}`, item);
+      if (key) byMergeKey.set(`${agentKey}|${key}`, item);
       continue;
     }
     if (base === "FILE_CHANGED" || base === "COMMAND_RUN") {

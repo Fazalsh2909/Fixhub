@@ -15,6 +15,7 @@ import { formatClock } from "../activity";
 import { ActivityRow } from "./ActivityFeed";
 
 interface Props {
+  taskId?: number | null;
   activities: Activity[];
   model: ExecutionModel;
   live: boolean;
@@ -26,8 +27,9 @@ interface Props {
   onOpenPath?: (path: string) => void;
 }
 
-const KINDS: { value: ActivityKind | "all" | "agents" | "tools" | "files" | "commands" | "tests" | "errors"; label: string }[] = [
+const KINDS: { value: ActivityKind | "all" | "agents" | "tools" | "files" | "commands" | "tests" | "errors" | "model"; label: string }[] = [
   { value: "all", label: "All activity" },
+  { value: "model", label: "Model" },
   { value: "agents", label: "Agents" },
   { value: "tools", label: "Tools" },
   { value: "files", label: "Files" },
@@ -55,6 +57,7 @@ const STATUSES: { value: StatusFilter; label: string }[] = [
 ];
 
 export default function ExecutionTimeline({
+  taskId,
   activities,
   model,
   live,
@@ -78,13 +81,14 @@ export default function ExecutionTimeline({
     [activities, filter, model.mode],
   );
 
+  const resetKey = `${taskId ?? ""}:${model.mode}`;
   useEffect(() => {
     setFilter(EMPTY_FILTER);
     setFollowing(true);
     stick.current = true;
     seenCount.current = 0;
     setUnseen(0);
-  }, [model.mode]);
+  }, [resetKey]);
 
   // Follow new events only while following is on and the user is at the bottom.
   useEffect(() => {

@@ -154,6 +154,9 @@ def test_on_tool_called_live(monkeypatch, tmp_path):
         on_tool=seen.append,
     )
     assert out.finished is True
-    assert [e["tool"] for e in seen] == ["read_file"]
+    # Live stream now also carries model/tool lifecycle markers; the real
+    # tool outcome itself appears exactly once.
+    assert [e["tool"] for e in seen if e.get("phase") == "completed"] == ["read_file"]
+    assert any(e.get("tool") == "model" and e.get("phase") == "model_completed" for e in seen)
 
 

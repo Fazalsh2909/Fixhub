@@ -2570,14 +2570,17 @@ def run_task_inline(
 
         def _live(ev: dict) -> None:
             try:
+                # Transient lifecycle markers (tool/model started) persist
+                # as TOOL_CALL too so the feed can show a running call; the
+                # frontend merges a started marker into its completion row.
                 _event(db, task.id, "TOOL_CALL", ev)
                 # FILE_CHANGED means the workspace actually changed. A rejected
                 # or gated edit did not write anything, so it must not claim it
                 # did (the production trace emitted FILE_CHANGED for a failed
                 # `oldString not found` edit).
-                if _is_file_change_event(ev):
+                if _is_file_change_event(ev) and ev.get("phase") in ("completed", None):
                     _event(db, task.id, "FILE_CHANGED", ev)
-                if ev.get("tool") == "run_command":
+                if ev.get("tool") == "run_command" and ev.get("phase") in ("completed", None):
                     _event(db, task.id, "COMMAND_RUN", ev)
                 import time as _time
 

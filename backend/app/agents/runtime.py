@@ -261,8 +261,10 @@ def run_assignment(
 
     def _on_tool(ev: dict) -> None:
         try:
-            tracker.note_tool_call(str(ev.get("tool") or ""))
-            tool_events.append(ev)
+            if ev.get("phase") == "completed" or ev.get("phase") is None:
+                if ev.get("phase") != "model_completed":
+                    tracker.note_tool_call(str(ev.get("tool") or ""))
+                tool_events.append(ev)
             events.emit(
                 db,
                 task_id=task.id,
@@ -272,6 +274,9 @@ def run_assignment(
                     "run_id": run_id,
                     "assignment_id": assignment_row.id,
                     "tool": ev.get("tool"),
+                    "phase": ev.get("phase"),
+                    "invocation_id": ev.get("invocation_id"),
+                    "error": ev.get("error"),
                     "args": ev.get("args"),
                     "ok": bool(ev.get("ok")),
                     "blocked": bool(ev.get("blocked")),

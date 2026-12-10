@@ -247,6 +247,103 @@ def test_sse_frames_carry_id_and_seq_and_resume_after_cursor(db):
     assert seen_first.startswith("retry:")
 
 
+def test_loop_emits_model_and_tool_lifecycle_events(tmp_path, monkeypatch):
+    """Real execution: model started/completed + tool started/completed."""
+    from app.agent import loop as _loop
+    from app.llm.client import AssistantMessage, ToolCall
+
+    seen: list[dict] = []
+    script = [
+        AssistantMessage("Investigating the failure.",
+                         [ToolCall("c1", "read_file", {"path": "a.py"})]),
+        AssistantMessage("Read the target file and verified the behavior.", []),
+    ]
+    calls = {"i": 0}
+
+    def fake_chat(messages, tools=None, **kw):
+        msg = script[min(calls["i"], len(script) - 1)]
+        calls["i"] += 1
+        return msg
+
+    monkeypatch.setattr(_loop._llm, "chat_completion", fake_chat)
+    monkeypatch.setattr(_loop._llm, "_active", lambda: ("https://llm.example", "k", "test-model-1"))
+    monkeypatch.setattr(_loop, "_execute", lambda ws, name, args: "--- a.py lines 1-1 of 1 ---\nx = 1\n")
+    out = _loop.run_agent(
+        workspace=str(tmp_path), trigger_type="issue", repository="r",
+        issue_title="t", issue_body="b", on_tool=seen.append,
+    )
+    assert out.finished is True
+    phases = [(e.get("tool"), e.get("phase")) for e in seen]
+    assert ("model", "model_started") in phases
+    assert ("model", "model_completed") in phases
+    assert ("read_file", "started") in phases
+    assert ("read_file", "completed") in phases
+    # Started must precede its completion, and the model marker carries only
+    # the safe model id (never a key or prompt text).
+    tool_phases = [p for t, p in phases if t == "read_file"]
+    assert tool_phases == ["started", "completed"]
+    model_rows = [e for e in seen if e.get("tool") == "model"]
+    assert all("test-model-1" in str(e.get("args")) or not e.get("args") for e in model_rows)
+    assert all("content" not in e and "messages" not in e for e in seen)
+    # Tool start carries the invocation id and sanitised args, no body.
+    started = [e for e in seen if e.get("tool") == "read_file" and e.get("phase") == "started"][0]
+    assert started.get("invocation_id") == "c1"
+    assert started.get("args", {}).get("path") == "a.py"
+
+
+def test_loop_emits_model_failure_and_redacts_error(tmp_path, monkeypatch):
+    from app.agent import loop as _loop
+
+    seen: list[dict] = []
+
+    def boom(messages, tools=None, **kw):
+        raise RuntimeError(f"gateway down token={GITHUB_TOKEN}")
+
+    monkeypatch.setattr(_loop._llm, "chat_completion", boom)
+    monkeypatch.setattr(_loop._llm, "_active", lambda: ("https://llm.example", "k", "m"))
+    try:
+        _loop.run_agent(
+            workspace=str(tmp_path), trigger_type="issue", repository="r",
+            issue_title="t", issue_body="b", on_tool=seen.append,
+        )
+    except RuntimeError:
+        pass
+    failed = [e for e in seen if e.get("phase") == "model_completed" and e.get("ok") is False]
+    assert failed, seen
+    assert GITHUB_TOKEN not in str(failed[0].get("error"))
+    assert "[REDACTED]" in str(failed[0].get("error"))
+
+
+def test_started_marker_is_not_a_tool_outcome(tmp_path, monkeypatch):
+    """Started markers reach on_tool but never enter LoopResult.events."""
+    from app.agent import loop as _loop
+    from app.llm.client import AssistantMessage, ToolCall
+
+    seen: list[dict] = []
+    script = [
+        AssistantMessage("", [ToolCall("c1", "read_file", {"path": "a.py"})]),
+        AssistantMessage("Read the file and confirmed the reported behavior.", []),
+    ]
+    calls = {"i": 0}
+
+    def fake_chat(messages, tools=None, **kw):
+        msg = script[min(calls["i"], len(script) - 1)]
+        calls["i"] += 1
+        return msg
+
+    monkeypatch.setattr(_loop._llm, "chat_completion", fake_chat)
+    monkeypatch.setattr(_loop._llm, "_active", lambda: ("https://llm.example", "k", "m"))
+    monkeypatch.setattr(_loop, "_execute", lambda ws, name, args: "content")
+    out = _loop.run_agent(
+        workspace=str(tmp_path), trigger_type="issue", repository="r",
+        issue_title="t", issue_body="b", on_tool=seen.append,
+    )
+    assert out.finished is True
+    assert [e.get("phase") for e in out.events] == ["model_completed", "completed", "model_completed"]
+    assert all(e.get("phase") != "started" for e in out.events)
+    assert any(e.get("phase") == "started" for e in seen)
+
+
 def test_agent_events_carry_seq_and_attribution(db):
     from app.agents.events import emit, read_events
 
