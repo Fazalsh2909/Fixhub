@@ -600,3 +600,142 @@ def test_provision_refuses_dead_owner_unconfirmed_destroy(db, ws_root, monkeypat
     with pytest.raises(_host.SandboxBlockedError):
         _fc.provision(tid, ws_dir)
     assert _ws.is_quarantined(tid)
+
+
+# --- fresh-task regression (Linux CI false recovery block) -------------------
+# Root cause: tests (and legacy direct-DB rows) create tasks with
+# status="RUNNING" and no lease/token/claimed_by. claim_task treated every
+# such row as a reclaim, and the host-backend gate then blocked it. These
+# tests pin the eligibility fix: no predecessor evidence -> no gate; any real
+# predecessor evidence -> full fail-closed gate.
+
+
+def test_fresh_running_row_without_lease_is_not_a_reclaim(db):
+    """RUNNING + no lease + no token + no claimed_by: fresh start."""
+    t = _task(db, status="RUNNING")
+    claimed = _claimed(db, t.id, "w-1")
+    assert bool(getattr(claimed, "reclaim_via_expired_lease", False)) is False
+    assert str(claimed.claim_token or "")
+
+
+def test_fresh_running_row_runs_without_recovery_gate(db, ws_root, monkeypatch):
+    """Fresh RUNNING row goes through run_task_inline with no gate block.
+
+    Host backend is the strictest case (it always blocks a real reclaim):
+    no predecessor evidence must never reach the gate.
+    """
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "host")
+    calls, _ = _fake_fc(monkeypatch)
+    t = _task(db, status="RUNNING")
+    out = _svc.run_task_inline(t.id, worker_id="w-1", source="unused")
+    # It must NOT be the recovery block; it proceeds to clone (source unused
+    # fails later) or any non-recovery outcome.
+    assert out.get("recovery") != "blocked", out
+    assert "recovery blocked" not in str(out.get("error", "")), out
+    assert not _ws.is_quarantined(t.id)
+
+
+def test_running_row_with_prior_token_but_no_lease_is_a_reclaim(db):
+    """RUNNING + prior token + no lease: an owner existed -> reclaim."""
+    t = _task(db, status="RUNNING")
+    row = db.query(Task).filter(Task.id == t.id).first()
+    row.claim_token = "prior-token"
+    row.lease_expires_at = None
+    db.commit()
+    claimed = _claimed(db, t.id, "w-2")
+    assert bool(getattr(claimed, "reclaim_via_expired_lease", False)) is True
+
+
+def test_running_row_with_claimed_by_but_no_lease_is_a_reclaim(db):
+    """RUNNING + claimed_by + no lease: an owner existed -> reclaim."""
+    t = _task(db, status="RUNNING")
+    row = db.query(Task).filter(Task.id == t.id).first()
+    row.claimed_by = "dead-worker"
+    row.lease_expires_at = None
+    db.commit()
+    claimed = _claimed(db, t.id, "w-2")
+    assert bool(getattr(claimed, "reclaim_via_expired_lease", False)) is True
+
+
+def test_gate_proceeds_for_never_started_reclaim_without_vm_evidence(db, ws_root, monkeypatch):
+    """Even if the gate runs, no predecessor evidence -> RECOVERY_SAFE.
+
+    Covers the gate-level Case A guard: pre-claim snapshot shows no owner,
+    no lease, no token; probe shows no record. No quarantine, no destroy.
+    """
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    calls, _ = _fake_fc(monkeypatch)
+    t = _task(db, status="RUNNING")
+    claimed = _claimed(db, t.id, "w-1")
+    rec = _svc._recover_predecessor(db, claimed)
+    assert rec["blocked"] is False and rec["vm_found"] is False, rec
+    assert calls["destroy"] == []
+    assert not _ws.is_quarantined(t.id)
+    types = [et for et, _ in _events(db, t.id)]
+    assert "RECOVERY_SAFE" in types
+
+
+def test_gate_still_blocks_never_started_row_with_vm_record(db, ws_root, monkeypatch):
+    """No DB predecessor evidence BUT a VM record exists: Case D, fail closed.
+
+    Absence of DB owner evidence never overrides positive VM evidence.
+    """
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    state = {"live_local": False, "live_pid": None, "owner": None, "any_record": True, "vm_keys": []}
+    calls, _ = _fake_fc(monkeypatch, state=state, destroy_ok=False)
+    t = _task(db, status="RUNNING")
+    _ws.create_workspace(t.id)
+    claimed = _claimed(db, t.id, "w-1")
+    rec = _svc._recover_predecessor(db, claimed)
+    assert rec["blocked"] is True, rec
+    assert _ws.is_quarantined(t.id)
+    types = [et for et, _ in _events(db, t.id)]
+    assert "RECOVERY_SAFE" not in types
+
+
+def test_gate_still_blocks_host_backend_with_prior_owner(db, ws_root, monkeypatch):
+    """Host backend + prior claimed_by: real predecessor -> blocked."""
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "host")
+    calls, _ = _fake_fc(monkeypatch)
+    t = _task(db, status="RUNNING")
+    row = db.query(Task).filter(Task.id == t.id).first()
+    row.claimed_by = "dead-worker"
+    db.commit()
+    claimed = _claimed(db, t.id, "w-2")
+    assert bool(getattr(claimed, "reclaim_via_expired_lease", False)) is True
+    rec = _svc._recover_predecessor(db, claimed)
+    assert rec["blocked"] is True, rec
+    assert _ws.is_quarantined(t.id)
+
+
+def test_expired_lease_reclaim_cannot_bypass_gate(db, ws_root, monkeypatch):
+    """Genuine expired lease: gate runs and blocks on unconfirmed destroy."""
+    from app.repo import workspace as _ws
+    from app.tasks import service as _svc
+
+    _backend(monkeypatch, "firecracker")
+    state = {"live_local": False, "live_pid": 4242, "owner": {"pid": 9999, "worker": "dead-w"}, "any_record": True}
+    calls, _ = _fake_fc(monkeypatch, state=state, destroy_ok=False)
+    t = _task(db)
+    _ws.create_workspace(t.id)
+    _claimed(db, t.id, "w-1")
+    _expire(db, t.id)
+    claimed2 = _claimed(db, t.id, "w-2")
+    assert bool(getattr(claimed2, "reclaim_via_expired_lease", False)) is True
+    rec = _svc._recover_predecessor(db, claimed2)
+    assert rec["blocked"] is True and rec["confirmed"] is False, rec
+    assert _ws.is_quarantined(t.id)
+    types = [et for et, _ in _events(db, t.id)]
+    assert "RECOVERY_SAFE" not in types

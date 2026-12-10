@@ -1190,6 +1190,7 @@ def claim_task(
     # workspace recovery before any clone/boot.
     prev_status = str(row.status or "")
     prev_token = str(getattr(row, "claim_token", "") or "")
+    prev_claimed_by = str(getattr(row, "claimed_by", "") or "")
     _prev_exp = getattr(row, "lease_expires_at", None)
     _prev_expired = False
     if prev_status == "RUNNING" and _prev_exp is not None:
@@ -1200,8 +1201,14 @@ def claim_task(
             _prev_expired = _exp_cmp < _now_cmp
         except TypeError:
             _prev_expired = False
+    # Legacy/fixture RUNNING rows with no lease, no token and no claimed_by
+    # never had a predecessor worker (direct-DB / pre-Phase-4 rows); they are
+    # a fresh start adopted by this claim, NOT a reclaim. A RUNNING row with
+    # a prior token or claimed_by but no lease DID have an owner whose state
+    # is unprovable -> still a reclaim (fail closed in the gate).
+    _prev_had_owner = bool(prev_token or prev_claimed_by)
     reclaim = prev_status == "RUNNING" and (
-        _prev_expired or _prev_exp is None
+        _prev_expired or (_prev_exp is None and _prev_had_owner)
     )
     if prev_status == "QUEUED" and prev_token:
         # The stale sweep (main._sweep_stale_running_tasks) returns an
@@ -1244,6 +1251,9 @@ def claim_task(
         # Transient (not a column): tells run_task_inline this claim adopted
         # a RUNNING row whose lease had expired (or had none), i.e. a
         # predecessor worker may have died mid-execution.
+        claimed_row._preclaim_claimed_by = prev_claimed_by
+        claimed_row._preclaim_claim_token = prev_token
+        claimed_row._preclaim_lease_expires_at = _prev_exp
         claimed_row.reclaim_via_expired_lease = bool(reclaim)
         claimed_row.claim_token = claim_token
     return claimed_row
@@ -2085,6 +2095,27 @@ def _recover_predecessor(db, task: Task) -> dict:
             verdict = None
         owner_live = verdict is True
         owner_uncertain = verdict is None
+    # Case A inside a reclaim-shaped claim: this row never had a predecessor
+    # (no prior claimed_by, no prior lease, no prior claim token) and the probe
+    # found no VM/guest evidence. Absence of a predecessor is not uncertainty
+    # about one: proceed without quarantine or destroy. Any real prior owner
+    # or any VM record keeps the full fail-closed path below.
+    _pre_token = str(getattr(task, "_preclaim_claim_token", "") or "")
+    _pre_exp = getattr(task, "_preclaim_lease_expires_at", None)
+    _pre_by = str(getattr(task, "_preclaim_claimed_by", "") or "")
+    _never_started = (
+        not _pre_by
+        and _pre_exp is None
+        and not _pre_token
+        and not state.get("any_record")
+        and not owner
+        and not state.get("live_pid")
+        and not state.get("live_pids")
+    )
+    if _never_started:
+        _event(db, tid, "RECOVERY_SAFE", {"reason": "no_predecessor_execution", "backend": backend_name})
+        db.commit()
+        return {"blocked": False, "vm_found": False, "confirmed": True}
     if owner_live:
         _quarantine_first("predecessor_owner_live")
         return _blocked(
