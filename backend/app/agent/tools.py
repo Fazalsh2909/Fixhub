@@ -498,13 +498,15 @@ def _build_execute_code_command(language: str, code: str) -> str:
     if language == "bash":
         return code
     payload = _json.dumps(code)
-    if _use_firecracker():
+    if _use_firecracker() or os.name != "nt":
+        # POSIX sh (Firecracker guest or Linux host): printf with the JSON
+        # literal single-quoted, piped to python3 on stdin. The payload
+        # never appears unquoted, so shell tricks cannot break out.
         return "printf '%s' " + _bash_single_quote(payload) + " | python3 -"
-    # Host backend (dev/test): cmd.exe has no printf and mangles embedded
-    # double quotes in argv, so pass the script on stdin via a tiny driver
-    # instead: `python -c "driver"` reads the JSON payload from stdin.
-    # cmd supports `type | interp` only through a pipe, which is exactly
-    # what this builds; the payload itself never appears in argv.
+    # Windows host backend (dev/test): cmd.exe has no printf and mangles
+    # embedded double quotes in argv, so pass the script on stdin via a
+    # tiny driver instead: `python -c "driver"` reads the JSON payload
+    # from stdin. The payload itself never appears in argv.
     import sys as _sys
 
     interp = _sys.executable or "python"

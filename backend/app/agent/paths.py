@@ -40,6 +40,14 @@ def resolve(workspace: str, rel: str) -> str:
     full = os.path.normpath(os.path.join(os.path.abspath(workspace), norm))
     if full != os.path.abspath(workspace) and not full.startswith(os.path.abspath(workspace) + os.sep):
         raise ValueError(f"path escapes workspace: {rel[:200]}")
+    # Symlink check: a lexical path inside the workspace can still escape
+    # through a symlinked component (e.g. cwd="escape_link" -> /tmp/...).
+    # Compare canonical paths on both sides so a workspace that itself sits
+    # under a symlink (macOS /tmp -> /private/tmp) stays usable.
+    real_full = os.path.realpath(full)
+    real_base = os.path.realpath(os.path.abspath(workspace))
+    if real_full != real_base and not real_full.startswith(real_base + os.sep):
+        raise ValueError(f"path escapes workspace: {rel[:200]}")
     return full
 
 
