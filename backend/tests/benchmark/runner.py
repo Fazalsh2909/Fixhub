@@ -2,6 +2,7 @@
 
 Usage (from backend/):
     python tests/benchmark/runner.py [--scenario ID] [--write-baseline]
+        [--sandbox host|firecracker] [--results-dir DIR]
 
 No network, no GitHub, no paid APIs: fixtures live in tmp dirs, the LLM is a
 deterministic script, GitHub API is mocked only where a scenario demands the
@@ -27,6 +28,106 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND = os.path.dirname(os.path.dirname(HERE))
 TMP = os.path.join(HERE, "results", "tmp")
+DEFAULT_RESULTS_DIR = os.path.join(HERE, "results")
+# Redirect benchmark outputs without touching tracked files or .env
+# permissions (e.g. to a directory owned by the account running the
+# benchmark on a deployed host):
+RESULTS_ENV_VAR = "FIXHUB_BENCH_RESULTS_DIR"
+_SANDBOX_BACKENDS = ("host", "firecracker")
+
+
+def _apply_sandbox_backend(selected, settings_obj=None):
+    """Force the benchmark's chosen sandbox backend onto its settings.
+
+    The selected value always wins, including the default ``host``: it is
+    written to the process environment (so a not-yet-imported
+    ``app.config`` reads it instead of the production ``.env`` value) and
+    onto the live settings object (so an already-imported ``app.config``
+    cannot keep the production value either). Returns the applied name.
+    """
+    backend = str(selected or "host").strip().lower()
+    if backend not in _SANDBOX_BACKENDS:
+        raise ValueError(
+            f"unknown sandbox backend {backend!r} (expected one of {_SANDBOX_BACKENDS})"
+        )
+    os.environ["SANDBOX_BACKEND"] = backend
+    if settings_obj is None:
+        from app.config import settings as settings_obj
+    settings_obj.SANDBOX_BACKEND = backend
+    return backend
+
+
+def _results_dir(explicit=None):
+    """Resolve where benchmark result files go (explicit > env > default)."""
+    chosen = explicit or os.environ.get(RESULTS_ENV_VAR) or DEFAULT_RESULTS_DIR
+    return os.path.abspath(chosen)
+
+
+def _ensure_results_dir(results_dir):
+    """Fail fast, before any scenario runs, if results cannot be written."""
+    try:
+        os.makedirs(results_dir, exist_ok=True)
+        probe = tempfile.NamedTemporaryFile(
+            dir=results_dir, prefix=".write-probe-", delete=True
+        )
+        probe.close()
+    except OSError as exc:
+        raise PermissionError(
+            f"benchmark results directory {results_dir!r} is not writable "
+            f"({exc}); run the benchmark as the repository owner or set "
+            f"{RESULTS_ENV_VAR}=<writable-dir> -- do not chmod .env"
+        ) from exc
+    return results_dir
+
+
+def _write_json_atomic(path, payload):
+    """Write JSON via a temp file + replace in the same directory.
+
+    Replace needs write access to the directory, not to the previous file,
+    so a result file left owned by another account cannot block the run.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _write_text_atomic(path, text):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _write_results(results_dir, summary, results, timestamp=None, write_baseline=False):
+    """Write latest.json + run-<ts>.json (and baseline files if asked)."""
+    os.makedirs(results_dir, exist_ok=True)
+    ts = timestamp or time.strftime("%Y%m%d-%H%M%S")
+    payload = {"summary": summary, "results": results}
+    latest = os.path.join(results_dir, "latest.json")
+    run_file = os.path.join(results_dir, f"run-{ts}.json")
+    _write_json_atomic(latest, payload)
+    _write_json_atomic(run_file, payload)
+    written = [latest, run_file]
+    if write_baseline:
+        baseline_json = os.path.join(results_dir, "baseline.json")
+        baseline_md = os.path.join(results_dir, "baseline.md")
+        _write_json_atomic(baseline_json, payload)
+        _write_text_atomic(baseline_md, render_report(summary, results))
+        written += [baseline_json, baseline_md]
+    return written
 
 
 def _parse_args():
@@ -36,6 +137,7 @@ def _parse_args():
     # Phase 5 parity: --sandbox host (default, everywhere) or firecracker
     # (Linux/KVM host only; fails closed without prerequisites).
     p.add_argument("--sandbox", default="host", choices=["host", "firecracker"])
+    p.add_argument("--results-dir", default="", help="output dir for result files")
     return p.parse_args()
 
 
@@ -57,11 +159,20 @@ def main() -> int:
     os.environ.setdefault("LLM_API_KEY", "bench-key")
     os.environ.setdefault("GITHUB_WEBHOOK_SECRET", "bench-secret")
     sys.path.insert(0, BACKEND)
-    if args.sandbox != "host":
-        from app.config import settings as _settings
-
-        _settings.SANDBOX_BACKEND = args.sandbox
-        print(f"[bench] SANDBOX_BACKEND={args.sandbox} (KVM host required)")
+    # Always apply the selected backend (including default host) so a
+    # production .env value (SANDBOX_BACKEND=firecracker) can never leak
+    # into a host benchmark, and vice versa.
+    applied = _apply_sandbox_backend(args.sandbox)
+    if applied == "firecracker":
+        print("[bench] SANDBOX_BACKEND=firecracker (KVM host required)")
+    else:
+        print("[bench] SANDBOX_BACKEND=host")
+    results_dir = _results_dir(getattr(args, "results_dir", ""))
+    try:
+        _ensure_results_dir(results_dir)
+    except PermissionError as exc:
+        print(str(exc))
+        return 2
 
     from tests.benchmark.scenarios import SCENARIOS
 
@@ -81,25 +192,12 @@ def main() -> int:
         )
     summary = summarize(results)
     print_report(summary, results)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    with open(
-        os.path.join(HERE, "results", "latest.json"), "w", encoding="utf-8"
-    ) as fh:
-        json.dump({"summary": summary, "results": results}, fh, indent=2)
-    with open(
-        os.path.join(HERE, "results", f"run-{ts}.json"), "w", encoding="utf-8"
-    ) as fh:
-        json.dump({"summary": summary, "results": results}, fh, indent=2)
+    written = _write_results(
+        results_dir, summary, results, write_baseline=args.write_baseline
+    )
     if args.write_baseline:
-        with open(
-            os.path.join(HERE, "results", "baseline.json"), "w", encoding="utf-8"
-        ) as fh:
-            json.dump({"summary": summary, "results": results}, fh, indent=2)
-        with open(
-            os.path.join(HERE, "results", "baseline.md"), "w", encoding="utf-8"
-        ) as fh:
-            fh.write(render_report(summary, results))
         print("baseline written")
+    print("[bench] results written: " + ", ".join(written))
     return 0 if summary["unexpected_failures"] == 0 else 1
 
 
