@@ -33,26 +33,29 @@ Redis restart. With no row the cutoff is unset and dispatch behaves as before.
 
 ## How it is activated (exactly once)
 
-Migration `0015_dispatch_cutoff` both creates the table and inserts **one**
-row: `cutoff_at` is the moment the upgrade ran, `reason` is
-`clean start (migration 0015)` and `set_by` is `alembic`. So
-`alembic upgrade head` is the activation step, and the row records it.
-
-The insert is guarded (`WHERE NOT EXISTS (SELECT 1 FROM dispatch_cutoff)`), so
-it cannot create a second row and never overwrites an operator value. A
-development database built by `create_all` has no row, which means "no cutoff":
-the code asks for the policy explicitly instead of inferring it from the
-table's existence.
-
-The cutoff is the deploy time, so any task created after the deploy is
-comfortably after it. A task created in the seconds before the migration is
-treated as historical and can still be started with Run.
-
-## Set it
+An operator sets it once, on purpose, after the deploy:
 
 ```bash
 cd /home/ubuntu/Fixhub/backend
 .  /home/ubuntu/.venvs/fixhub312/bin/activate
+alembic upgrade head    # schema only: creates the table, inserts nothing
+python -m app.tasks.cutoff --show
+python -m app.tasks.cutoff --set --reason "clean start" --by "$USER"
+```
+
+A migration must never invent a policy row. Migration `0015` originally
+inserted one at upgrade time; `0016_cutoff_no_backfill` removes exactly that
+`set_by='alembic'` row and leaves operator values untouched. Until an operator
+runs `--set`, the table is empty and "no cutoff" applies everywhere, including
+a database built by `create_all`.
+
+`set_cutoff` always updates the single row (keeping the replaced value in
+`previous_cutoff_at`), so there is exactly one active cutoff and every change
+is auditable.
+
+## Set it
+
+```bash
 python -m app.tasks.cutoff --show
 python -m app.tasks.cutoff --set --reason "clean start" --by "$USER"
 python -m app.tasks.cutoff --set --at 2026-12-09T12:00:00+00:00 --reason "backfill"
