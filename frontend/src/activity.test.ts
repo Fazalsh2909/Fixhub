@@ -299,6 +299,71 @@ describe("current activity", () => {
   });
 });
 
+describe("live trace fields", () => {
+  it("carries narration, previews and truncation onto the activity", () => {
+    const item = single(
+      tool(
+        "run_command",
+        { command: "pytest -q" },
+        {
+          note: "Running the backend tests now.",
+          stdout_preview: "3 passed",
+          stderr_preview: "",
+          output_preview: "",
+          output_truncated: true,
+          duration_ms: 900,
+        },
+      ),
+    );
+    expect(item.details.note).toBe("Running the backend tests now.");
+    expect(item.details.stdoutPreview).toBe("3 passed");
+    expect(item.details.outputTruncated).toBe(true);
+    expect(item.details.durationMs).toBe(900);
+  });
+
+  it("labels a pytest run from its recorded exit code only", () => {
+    const passing = single(
+      tool("run_command", { command: "pytest -q" }, { exit_code: 0 }),
+    );
+    expect(passing.title).toBe("Running `pytest -q`");
+    expect(passing.detail).toContain("tests passed");
+
+    const failing = single(
+      tool("run_command", { command: "npm test" }, { exit_code: 1 }),
+    );
+    expect(failing.detail).toContain("tests failed (exit 1)");
+    expect(failing.tone).toBe("failed");
+
+    const unknown = single(tool("run_command", { command: "pytest -q" }, {}));
+    expect(unknown.detail).not.toContain("tests passed");
+    expect(unknown.detail).not.toContain("tests failed");
+  });
+
+  it("merges previews from the mirrored COMMAND_RUN event", () => {
+    const feed = buildActivityFeed([
+      ev("TOOL_CALL", { tool: "run_command", args: { command: "pytest" }, ok: true, step: 1, exit_code: 0 }, 1),
+      ev(
+        "COMMAND_RUN",
+        {
+          tool: "run_command",
+          args: { command: "pytest" },
+          ok: true,
+          step: 1,
+          exit_code: 0,
+          stdout_preview: "1 passed",
+          stderr_preview: "warning: slow",
+          note: "Checking the patch now.",
+        },
+        2,
+      ),
+    ]);
+    expect(feed).toHaveLength(1);
+    expect(feed[0].details.stdoutPreview).toBe("1 passed");
+    expect(feed[0].details.stderrPreview).toBe("warning: slow");
+    expect(feed[0].details.note).toBe("Checking the patch now.");
+  });
+});
+
 describe("payload parsing", () => {
   it("returns an object for valid JSON and {} otherwise", () => {
     expect(parsePayload('{"tool":"read_file"}')).toEqual({ tool: "read_file" });

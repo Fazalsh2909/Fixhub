@@ -121,6 +121,12 @@ export function ActivityRow({
           )}
         </div>
         {activity.detail && <div className="activity-detail">{activity.detail}</div>}
+        {details.note && (
+          <div className="activity-note" data-testid="activity-note">
+            <MessageSquare size={11} aria-hidden="true" />
+            <span>{details.note}</span>
+          </div>
+        )}
         {details.path && onOpenPath && (
           <button
             type="button"
@@ -224,11 +230,41 @@ export function ActivityRow({
                 Open on GitHub
               </a>
             )}
-            {details.output && (
-              <>
-                <div className="activity-output-label">Command output (redacted, truncated)</div>
-                <pre className="activity-output">{details.output}</pre>
-              </>
+            {(details.output || details.stdoutPreview || details.stderrPreview || details.outputPreview) && (
+              <div className="activity-outputs">
+                {details.output && (
+                  <>
+                    <div className="activity-output-label">
+                      Command output (redacted{details.outputTruncated ? ", truncated" : ""})
+                    </div>
+                    <pre className="activity-output">{details.output}</pre>
+                  </>
+                )}
+                {details.stdoutPreview && (
+                  <>
+                    <div className="activity-output-label">
+                      stdout (redacted{details.outputTruncated ? ", truncated" : ""})
+                    </div>
+                    <pre className="activity-output">{details.stdoutPreview}</pre>
+                  </>
+                )}
+                {details.stderrPreview && (
+                  <>
+                    <div className="activity-output-label">
+                      stderr (redacted{details.outputTruncated ? ", truncated" : ""})
+                    </div>
+                    <pre className="activity-output activity-output-err">{details.stderrPreview}</pre>
+                  </>
+                )}
+                {details.outputPreview && (
+                  <>
+                    <div className="activity-output-label">
+                      Output preview (redacted{details.outputTruncated ? ", truncated" : ""})
+                    </div>
+                    <pre className="activity-output">{details.outputPreview}</pre>
+                  </>
+                )}
+              </div>
             )}
           </div>
         )}

@@ -20,7 +20,7 @@ from app.github import publisher as _pub
 from app.repo import workspace as _ws
 
 
-def _event(db, task_id: int, type_: str, data: dict, *, limit: int = 4000) -> None:
+def _event(db, task_id: int, type_: str, data: dict, *, limit: int = 8000) -> None:
     db.add(TaskEvent(task_id=task_id, type=type_, data_json=json.dumps(data)[:limit]))
 
 

@@ -376,6 +376,11 @@ def run_agent(
                 )
             tool_calls += 1
             args = tc.arguments or {}
+            # Observability: narration is the agent's visible progress text
+            # beside this batch of calls. Provider text only, never hidden
+            # reasoning; emitted on the first call event of the batch.
+            batch_note = _batch_note(assistant.content)
+            _tool_started = time.monotonic()
             blocked = governor.before(tc.name, args)
             if blocked is not None:
                 result = blocked
@@ -403,6 +408,32 @@ def run_agent(
                     )
                     if excerpt:
                         meta["output"] = excerpt
+                    else:
+                        # Split previews keep stderr visible on its own. A
+                        # file-dump command (cat/head/...) still gets nothing:
+                        # that output IS file content and must not persist.
+                        from app.agent import observability as _obs
+
+                        if not _command_reads_files(str(args.get("command", ""))):
+                            _out, _err, _trunc = _obs.stdout_stderr_preview(result)
+                            if _out:
+                                meta["stdout_preview"] = _out
+                            if _err:
+                                meta["stderr_preview"] = _err
+                            if _trunc:
+                                meta["output_truncated"] = True
+                elif tc.name != "run_command":
+                    # Bounded, redacted output preview for every other tool
+                    # (search hits, listings, git output, write results).
+                    # read_file/git_diff are reduced inside output_preview
+                    # so file bodies and full diffs never enter an event.
+                    from app.agent import observability as _obs
+
+                    _preview, _trunc = _obs.output_preview(result, name=tc.name)
+                    if _preview:
+                        meta["output_preview"] = _preview
+                    if _trunc:
+                        meta["output_truncated"] = True
                 # exit_code is authoritative (null = timeout). A non-zero
                 # command is a failed command, not a successful action: it must
                 # never count as progress or investigation evidence.
@@ -430,7 +461,13 @@ def run_agent(
                 "args": _summarise_args(args),
                 "ok": ok,
                 "step": tool_calls,
+                # Observability: real measured execution time of this call
+                # (cached reads included), for every tool, not just commands.
+                "duration_ms": int((time.monotonic() - _tool_started) * 1000),
             }
+            if batch_note:
+                ev["note"] = batch_note
+                batch_note = ""
             ev.update(meta)
             if blocked is not None:
                 ev["blocked"] = True
@@ -1216,6 +1253,23 @@ def _output_excerpt(
         # The tail holds the assertion/failure lines that explain a result.
         raw = "\u2026" + raw[-max(0, limit - 1) :]
     return raw
+
+
+def _batch_note(content: object) -> str:
+    """Visible assistant progress text beside a tool-call batch, or "".
+
+    Many providers return ``content: null`` here, which yields no note.
+    Non-empty text is redacted and bounded by the shared sanitiser; it is
+    emitted at most once per model reply, on its first tool call.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    try:
+        from app.agent import observability as _obs
+
+        return _obs.narration_preview(content)
+    except Exception:
+        return ""
 
 
 def summarize_event(ev: dict) -> str:

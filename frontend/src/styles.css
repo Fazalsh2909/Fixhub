@@ -856,6 +856,11 @@ svg.lucide { flex: none; }
 .activity-details dd { margin: 0; color: var(--muted-foreground); overflow-wrap: anywhere; }
 .activity-details pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10.5px; color: var(--muted-foreground); max-height: 150px; overflow: auto; }
 .activity-output-label { color: var(--tertiary); font-size: var(--text-2xs); }
+.activity-note { display: flex; gap: 5px; align-items: flex-start; margin-top: 3px; color: var(--muted-foreground); font-size: var(--text-xs); font-style: italic; }
+.activity-note svg { flex: none; margin-top: 2px; }
+.activity-note span { overflow-wrap: anywhere; white-space: pre-wrap; }
+.activity-outputs { display: flex; flex-direction: column; gap: 4px; }
+.activity-output-err { border-left: 2px solid var(--danger, #e5534b); }
 .activity-output { background: var(--surface-sunken); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 6px 7px; }
 .activity-link { font-size: var(--text-xs); }
 

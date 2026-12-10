@@ -284,7 +284,14 @@ def task_events(
     )
     return {
         "events": [
-            {"id": e.id, "type": e.type, "data": e.data_json, "at": str(e.created_at)} for e in rows
+            {
+                "id": e.id,
+                "seq": e.id,
+                "type": e.type,
+                "data": e.data_json,
+                "at": str(e.created_at),
+            }
+            for e in rows
         ]
     }
 
@@ -331,21 +338,36 @@ def post_chat(task_id: int, payload: dict, request: Request,
 
 
 @router.get("/api/tasks/{task_id}/chat/stream")
-def chat_stream(task_id: int, after: int = Query(default=0, ge=0),
+def chat_stream(task_id: int, request: Request, after: int = Query(default=0, ge=0),
                 user: User = Depends(get_current_user),
                 db: Session = Depends(_db)):
-    """SSE stream of task events (chat + trace). Polls DB for ~60s.
+    """SSE stream of task events (chat + trace).
 
-    Frontend uses this for live TraceView updates while the worker runs.
-    Event format: `data: {json}\n\n`, with `: ping` keepalives.
+    Events are persisted first (by the worker), then broadcast here, so a
+    reconnect replays everything after the cursor with no gaps and no
+    duplicates. The resume cursor is the `Last-Event-ID` header the browser
+    sends automatically (the last SSE `id:` we sent); the explicit `after`
+    query still works for the first connection. Each frame carries `id:` +
+    `seq` (the same monotonic row id) so ordering survives any reconnect.
+    The connection stays open until the client goes away; `: ping`
+    keepalives every second keep proxies from dropping it.
     """
     _task_or_404(db, task_id, user)
+
+    cursor0 = after
+    header = (request.headers.get("last-event-id") or "").strip()
+    if header:
+        try:
+            cursor0 = max(cursor0, int(header))
+        except ValueError:
+            pass
 
     def _gen():
         from app.db.database import SessionLocal as _SessionLocal
 
-        cursor = after
-        for _ in range(60):
+        cursor = cursor0
+        yield "retry: 2000\n\n"
+        while True:
             s = _SessionLocal()
             try:
                 rows = (
@@ -357,19 +379,29 @@ def chat_stream(task_id: int, after: int = Query(default=0, ge=0),
                 )
                 for e in rows:
                     cursor = max(cursor, e.id)
-                    yield f"data: {json.dumps({'id': e.id, 'type': e.type, 'data': e.data_json, 'at': str(e.created_at)})}\n\n"
-                if rows:
-                    pass
-                else:
+                    payload = json.dumps(
+                        {
+                            "id": e.id,
+                            "seq": e.id,
+                            "type": e.type,
+                            "data": e.data_json,
+                            "at": str(e.created_at),
+                        }
+                    )
+                    yield f"id: {e.id}\ndata: {payload}\n\n"
+                if not rows:
                     yield ": ping\n\n"
             finally:
                 s.close()
             import time as _time
 
             _time.sleep(1)
-        yield "event: done\ndata: {}\n\n"
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/api/tasks/{task_id}/approve")

@@ -235,6 +235,42 @@ describe("Agent activity feed", () => {
     await waitFor(() => expect(stream.closed).toBe(true));
   });
 
+  it("shows narration apart from the tool line, and expandable stdout/stderr", async () => {
+    stubTasks({
+      1: [
+        [
+          7,
+          "TOOL_CALL",
+          {
+            tool: "run_command",
+            args: { command: "pytest -q" },
+            ok: false,
+            step: 5,
+            exit_code: 1,
+            cwd: "backend",
+            duration_ms: 4200,
+            summary: "Ran `pytest -q` — exit 1",
+            note: "Two tests failed on the mocked Redis connection. I am investigating.",
+            stdout_preview: "11 passed, 1 failed",
+            stderr_preview: "FAILED tests/test_ide.py::test_x",
+            output_truncated: true,
+          },
+        ],
+      ],
+    });
+    render(<ActivityFeed taskId={1} status="RUNNING" />);
+
+    const note = await screen.findByTestId("activity-note");
+    expect(note.textContent).toContain("I am investigating.");
+    expect(note.textContent).not.toContain("Ran `pytest");
+
+    fireEvent.click(screen.getByRole("button", { name: /technical details/i }));
+    expect(screen.getByText(/stdout \(redacted, truncated\)/)).not.toBeNull();
+    expect(screen.getByText(/stderr \(redacted, truncated\)/)).not.toBeNull();
+    expect(screen.getByText("11 passed, 1 failed")).not.toBeNull();
+    expect(screen.getByText("FAILED tests/test_ide.py::test_x")).not.toBeNull();
+  });
+
   it("keeps review and task failures visible without inventing activity", async () => {
     stubTasks({ 1: [] });
     render(

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 
-_MAX_PAYLOAD = 4000
+# Generous enough for bounded tool previews (command output, search hits);
+# the loop already redacts and caps every field before an event is built.
+_MAX_PAYLOAD = 8000
 
 
 def emit(
@@ -85,6 +87,7 @@ def read_events(
         out.append(
             {
                 "id": row.id,
+                "seq": row.id,
                 "task_id": row.task_id,
                 "agent_run_id": row.agent_run_id,
                 "assignment_id": row.assignment_id,

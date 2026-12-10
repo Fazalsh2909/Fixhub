@@ -1,4 +1,4 @@
-import { humanize, type Activity, type ActivityKind } from "./activity";
+import { humanize, isTestCommand, type Activity, type ActivityKind } from "./activity";
 import type {
   AgentReviewView,
   AgentRunView,
@@ -457,11 +457,64 @@ export type StatusFilter = "all" | "ok" | "failed" | "running" | "warning" | "in
 
 export interface ActivityFilter {
   agent: string; // "all" or an agent type
-  kind: string; // "all" or an ActivityKind
+  kind: string; // "all", an ActivityKind, or a group: agents/tools/files/commands/tests/errors
   status: StatusFilter;
+  query?: string; // free-text search over title, detail, args, outputs and note
 }
 
-export const EMPTY_FILTER: ActivityFilter = { agent: "all", kind: "all", status: "all" };
+export const EMPTY_FILTER: ActivityFilter = {
+  agent: "all",
+  kind: "all",
+  status: "all",
+  query: "",
+};
+
+/** Kind groups for the filter dropdown. "tests" groups test commands and
+ *  verification events; the rest map onto recorded kinds. */
+export function kindGroupMatches(item: Activity, kind: string): boolean {
+  switch (kind) {
+    case "agents":
+      return !!item.agent || item.kind === "review" || item.kind === "pull-request";
+    case "tools":
+      return !!item.details.tool;
+    case "files":
+      return item.kind === "read" || item.kind === "search" || item.kind === "inspect" || item.kind === "edit";
+    case "commands":
+      return item.kind === "command";
+    case "tests":
+      return (
+        isTestCommand(item.details.command || "") ||
+        item.details.eventTypes.some((t) => t.includes("VERIFICATION"))
+      );
+    case "errors":
+      return item.tone === "failed" || item.kind === "error";
+    default:
+      return item.kind === (kind as ActivityKind);
+  }
+}
+
+function matchesQuery(item: Activity, raw: string): boolean {
+  const q = raw.trim().toLowerCase();
+  if (!q) return true;
+  const d = item.details;
+  const haystack = [
+    item.title,
+    item.detail,
+    d.tool || "",
+    d.path || "",
+    d.command || "",
+    d.cwd || "",
+    JSON.stringify(d.args),
+    d.output || "",
+    d.outputPreview || "",
+    d.stdoutPreview || "",
+    d.stderrPreview || "",
+    d.note || "",
+  ]
+    .join("\n")
+    .toLowerCase();
+  return q.split(/\s+/).every((word) => haystack.includes(word));
+}
 
 export function filterActivities(
   activities: Activity[],
@@ -470,8 +523,9 @@ export function filterActivities(
 ): Activity[] {
   return activities.filter((item) => {
     if (filter.agent !== "all" && agentKeyOf(item, mode) !== filter.agent) return false;
-    if (filter.kind !== "all" && item.kind !== (filter.kind as ActivityKind)) return false;
+    if (filter.kind !== "all" && !kindGroupMatches(item, filter.kind)) return false;
     if (filter.status !== "all" && item.tone !== filter.status) return false;
+    if (filter.query && !matchesQuery(item, filter.query)) return false;
     return true;
   });
 }

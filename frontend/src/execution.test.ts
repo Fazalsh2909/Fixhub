@@ -418,6 +418,48 @@ describe("activity filtering and attribution", () => {
     expect(filterActivities(activities, { agent: "all", kind: "all", status: "failed" }, "multi")).toHaveLength(1);
     expect(filterActivities(activities, { agent: "test_engineer", kind: "all", status: "all" }, "multi")).toHaveLength(0);
   });
+
+  it("filters by search text over commands, paths and notes", () => {
+    const activities = feed([
+      ev("AGENT_TOOL_CALL", {
+        agent_type: "issue_fixer",
+        run_id: 21,
+        tool: "run_command",
+        args: { command: "pytest tests/test_ide.py" },
+        ok: true,
+        step: 1,
+        summary: "Ran pytest",
+        exit_code: 0,
+        note: "Running the IDE tests now.",
+        stdout_preview: "12 passed",
+      }),
+      ev("AGENT_TOOL_CALL", {
+        agent_type: "code_reviewer",
+        run_id: 22,
+        tool: "read_file",
+        args: { path: "src/a.ts" },
+        ok: true,
+        step: 1,
+        summary: "Read src/a.ts",
+      }),
+    ]);
+    const q = (query: string) =>
+      filterActivities(activities, { agent: "all", kind: "all", status: "all", query }, "multi");
+    expect(q("pytest")).toHaveLength(1);
+    expect(q("12 passed")).toHaveLength(1);
+    expect(q("IDE tests")).toHaveLength(1);
+    expect(q("src/a.ts")).toHaveLength(1);
+    expect(q("nope")).toHaveLength(0);
+    expect(q("")).toHaveLength(2);
+
+    // The Tests group picks up the pytest command.
+    expect(
+      filterActivities(activities, { agent: "all", kind: "tests", status: "all" }, "multi"),
+    ).toHaveLength(1);
+    expect(
+      filterActivities(activities, { agent: "all", kind: "files", status: "all" }, "multi"),
+    ).toHaveLength(1);
+  });
 });
 
 describe("elapsed", () => {

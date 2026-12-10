@@ -17,8 +17,9 @@ export type ActivityKind =
   | "lifecycle"
   | "error";
 
-/** Everything the expandable technical section may show. Only operational
- *  metadata is represented here: no prompts, no reasoning, no file bodies. */
+/** Everything the expandable technical section may show. Operational
+ *  metadata plus bounded, redacted output previews only: no prompts, no
+ *  hidden reasoning, no file bodies (the backend enforces the same rule). */
 export interface ActivityDetails {
   eventTypes: string[];
   tool?: string;
@@ -30,6 +31,15 @@ export interface ActivityDetails {
   durationMs?: number;
   timedOut?: boolean;
   output?: string;
+  /** Bounded output preview for non-command tools (search, git, listings). */
+  outputPreview?: string;
+  /** Separate stdout/stderr previews for commands. */
+  stdoutPreview?: string;
+  stderrPreview?: string;
+  /** True when the stored preview was head/tail truncated by the backend. */
+  outputTruncated?: boolean;
+  /** Agent-written progress text beside its tool calls (never reasoning). */
+  note?: string;
   step?: number;
   url?: string;
 }
@@ -165,6 +175,15 @@ function commandTone(payload: Record<string, unknown>): ActivityTone {
   return "ok";
 }
 
+/** A command that looks like a test run (label only: pass/fail still comes
+ *  from the recorded exit code, never inferred from the command text). */
+const TEST_COMMAND =
+  /\b(pytest|unittest|npm\s+(run\s+)?test|pnpm\s+test|yarn\s+test|vitest|jest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test|ctest|tox|nox\b|make\s+test|ctest|phpunit|rspec)\b/i;
+
+export function isTestCommand(command: string): boolean {
+  return !!command && TEST_COMMAND.test(command);
+}
+
 function toolTone(payload: Record<string, unknown>): ActivityTone {
   if (payload.blocked === true || payload.stalled === true) return "failed";
   if (payload.ok === false) return "failed";
@@ -260,13 +279,30 @@ export function formatToolActivity(
       ? payload.duration_ms
       : undefined;
 
+  const kind: ActivityKind =
+    (tool === "run_command" || tool === "ide_terminal") && isTestCommand(str(args.command))
+      ? "command"
+      : TOOL_KINDS[tool] || "lifecycle";
+  const command = str(args.command) || undefined;
+  const isTest = command ? isTestCommand(command) : false;
+  // Test verdicts ride in the detail line (never the title) and are stated
+  // only when a real exit code was recorded — never inferred from the text.
+  const testLabel =
+    isTest && exitCode !== undefined && !summary
+      ? exitCode === null
+        ? "test run · timed out"
+        : exitCode === 0
+          ? "test run · tests passed"
+          : `test run · tests failed (exit ${exitCode})`
+      : "";
+  const mergedDetail = [detail, testLabel].filter(Boolean).join(" · ");
   return {
     key: `e${event.id}`,
     id: event.id,
     lastId: event.id,
-    kind: TOOL_KINDS[tool] || "lifecycle",
+    kind,
     title,
-    detail,
+    detail: mergedDetail,
     tone:
       tool === "run_command" || tool === "ide_terminal"
         ? commandTone(payload)
@@ -277,12 +313,17 @@ export function formatToolActivity(
       tool,
       args,
       path: str(args.path) || undefined,
-      command: str(args.command) || undefined,
+      command,
       cwd: str(payload.cwd) || undefined,
       exitCode,
       durationMs,
       timedOut: payload.timed_out === true ? true : undefined,
       output: str(payload.output) || undefined,
+      outputPreview: str(payload.output_preview) || undefined,
+      stdoutPreview: str(payload.stdout_preview) || undefined,
+      stderrPreview: str(payload.stderr_preview) || undefined,
+      outputTruncated: payload.output_truncated === true ? true : undefined,
+      note: str(payload.note).trim() || undefined,
       step: stepOf(payload),
     },
     agent: agentRefOf(payload),
@@ -609,6 +650,21 @@ function mergeEvent(target: Activity, type: string, payload: Record<string, unkn
   }
   if (!target.details.output && str(payload.output)) {
     target.details.output = str(payload.output);
+  }
+  if (!target.details.outputPreview && str(payload.output_preview)) {
+    target.details.outputPreview = str(payload.output_preview);
+  }
+  if (!target.details.stdoutPreview && str(payload.stdout_preview)) {
+    target.details.stdoutPreview = str(payload.stdout_preview);
+  }
+  if (!target.details.stderrPreview && str(payload.stderr_preview)) {
+    target.details.stderrPreview = str(payload.stderr_preview);
+  }
+  if (target.details.outputTruncated === undefined && payload.output_truncated === true) {
+    target.details.outputTruncated = true;
+  }
+  if (!target.details.note && str(payload.note).trim()) {
+    target.details.note = str(payload.note).trim();
   }
 }
 
