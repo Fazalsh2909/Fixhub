@@ -468,7 +468,7 @@ def _bash_single_quote(value: str) -> str:
     the standard '\'' sequence, so the script text can never break out of
     the heredoc driver and the host Python string stays a plain literal.
     """
-    return "'" + value.replace("'", "'\''") + "'"
+    return "'" + value.replace("'", "'\\''") + "'"
 
 
 def _build_execute_code_command(language: str, code: str) -> str:
@@ -479,12 +479,12 @@ def _build_execute_code_command(language: str, code: str) -> str:
     `_check_allowed` still scans the built text host-side (and guest-side
     via `exec_in_guest`).
 
-    python: the model code is embedded as a JSON string literal and piped to
-    the interpreter on stdin, so no temp file is written into the workspace
-    and the code cannot be mangled by shell quoting. JSON strings are also
-    valid Python literals, so `__import__('json').loads(...)` recovers the
-    exact text. Everything still runs inside the jailed cwd with the
-    scrubbed sandbox env.
+    python: the model code is piped VERBATIM to `python3 -` on stdin, so no
+    temp file is written into the workspace and the interpreter executes the
+    script text itself (`python3 -` reads the program from stdin; wrapping
+    it in quotes would make it a no-op string literal). Single-quoting
+    protects embedded quotes from the shell. Everything still runs inside
+    the jailed cwd with the scrubbed sandbox env.
 
     The interpreter name is backend-dependent: the Firecracker guest (POSIX
     sh) has `python3`; the Windows host backend runs cmd.exe, where `python3`
@@ -497,12 +497,13 @@ def _build_execute_code_command(language: str, code: str) -> str:
 
     if language == "bash":
         return code
-    payload = _json.dumps(code)
     if _use_firecracker() or os.name != "nt":
-        # POSIX sh (Firecracker guest or Linux host): printf with the JSON
-        # literal single-quoted, piped to python3 on stdin. The payload
-        # never appears unquoted, so shell tricks cannot break out.
-        return "printf '%s' " + _bash_single_quote(payload) + " | python3 -"
+        # POSIX sh (Firecracker guest or Linux host): printf the RAW script
+        # (single-quoted so quotes survive) straight to python3 on stdin.
+        # Piping a quoted JSON string instead would run as a no-op string
+        # literal expression: exit 0, no output, no side effects.
+        return "printf '%s' " + _bash_single_quote(code) + " | python3 -"
+    payload = _json.dumps(code)
     # Windows host backend (dev/test): cmd.exe has no printf and mangles
     # embedded double quotes in argv, so pass the script on stdin via a
     # tiny driver instead: `python -c "driver"` reads the JSON payload
